@@ -38,6 +38,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Optional
 from storage_manager import StorageManager, TMP_DIR
+import video_metadata as _vm
 import re
 import win_perf
 
@@ -304,8 +305,9 @@ class VideoRecorder:
     def recording(self) -> bool:
         return self._cur is not None
 
-    def start_cycle(self, start_ts: Optional[float] = None, layout: Optional[dict] = None):
-        """layout: hasil tile_view.layout_meta(slots); ditulis ke metadata mp4."""
+    def start_cycle(self, start_ts: Optional[float] = None, layout: Optional[dict] = None, tags: Optional[dict] = None):
+        """layout: hasil tile_view.layout_meta(slots); ditulis ke metadata mp4.
+        tags: metadata tambahan (model, station, dll); 'comment' diabaikan (milik layout)."""
         start_ts = start_ts or time.time()
 
         # pengaman: rantai putus -> sesi lama dibuang, berikutnya genesis
@@ -323,12 +325,16 @@ class VideoRecorder:
         rate_k = _rate_k(self.frame_width, self.frame_height, self.fps)
         if tag:
             extra += ["-metadata", f"comment={tag}"]
+        # Metadata tambahan dari tags (kecuali 'comment' yang sudah dipakai layout)
+        if tags:
+            vm_args = _vm.ffmpeg_args({k: v for k, v in tags.items() if k != "comment"})
+            extra += vm_args
         cmd = [_FFMPEG, "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
                "-s", f"{self.frame_width}x{self.frame_height}",
                "-pix_fmt", "bgr24", "-r", str(self.fps), "-i", "-",
                "-c:v", self.codec, "-crf", _CRF, "-preset", _PRESET,
                "-maxrate", f"{rate_k}k", "-bufsize", f"{rate_k * 2}k",
-               "-pix_fmt", "yuv420p", *extra, "-movflags", "+faststart",
+               "-pix_fmt", "yuv420p", *extra, "-movflags", "+faststart+use_metadata_tags",
                str(temp)]
         s = _Session(cmd, temp, start_ts, self.fps)
         s.label = LABEL_GENESIS if self._genesis_next else ""
@@ -555,3 +561,4 @@ class VideoRecorder:
             s.temp_path.unlink()
         except Exception:
             pass
+# VIDEO_RECORDER_METADATA_PATCH_APPLIED

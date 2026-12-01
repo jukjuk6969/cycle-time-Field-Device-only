@@ -56,6 +56,10 @@ from plc_logic import compile_program
 from plc_engine import Engine
 from tkinter import ttk, filedialog, messagebox, simpledialog
 from plc_engine import poly_bbox, point_in_poly, poly_area
+from color_model import sample_color
+import hashlib
+import color_profile as cprof
+import setpoints as _sp
 
 XML_VERSION = "4"
 DEFAULT_XML = Path(__file__).parent / "config" / "logic_config.xml"
@@ -68,6 +72,9 @@ TAG_EXPECTED = "expected"
 TAGS = (TAG_MANDATORY, TAG_EXPECTED)
 MIN_ROI_PX = 10
 MAX_SOURCES = 9
+ROLE_COLOR = "color"
+SETPOINT_JSON = _sp.DEFAULT_PATH
+ROLE_OBJ = "object"
 
 
 @dataclass
@@ -117,6 +124,12 @@ class RoiDef:
         return ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
 
 @dataclass
+class ColorRoi(RoiDef):
+    """ROI untuk sampling warna: hanya menyimpan koordinat (polygon/rect). 
+    Properti warna ditangani oleh color_model.py (training/classification)."""
+    pass
+
+@dataclass
 class LogicConfig:
     input: Optional[RoiDef] = None
     output: Optional[RoiDef] = None
@@ -128,6 +141,10 @@ class LogicConfig:
     max_det: int = 0                            # 0 = tanpa batas; K = K deteksi ber-conf tertinggi
     program: str = ""                           # kosong = template; isi = program PLC teks
     sources: dict = field(default_factory=dict)
+    color_rois: list = field(default_factory=list)
+    color_params: dict = field(default_factory=lambda: {"dwell": 5.0, "min_ratio": 0.6})
+    color_refs: dict = field(default_factory=dict)   # roi_id -> cprof.ColorRef (warna part model ini)
+    color_geom: str = ""                             # hash geometri color_rois saat color_refs diambil
 
     def rois_of(self, slot: int) -> list:
         return [r for r in self.all_rois() if r.source == slot]
@@ -141,14 +158,72 @@ class LogicConfig:
         return out
 
     def find(self, rid: Optional[str]) -> Optional[RoiDef]:
+        for c in self.color_rois:
+            if c.id == rid:
+                return c
         for r in self.all_rois():
             if r.id == rid:
                 return r
         return None
 
+    def next_color_id(self) -> str:
+        nums = []
+        for r in self.color_rois:
+            t = r.id.split("_")[-1] if r.id.startswith("setpoint_") else r.id[1:]
+            if t.isdigit():
+                nums.append(int(t))
+        return f"setpoint_{max(nums, default=0) + 1}"
+
     def next_seq_id(self) -> str:
         nums = [int(r.id[1:]) for r in self.sequence if r.id[1:].isdigit()]
         return f"s{max(nums, default=0) + 1}"
+
+def color_geometry_hash(cfg: LogicConfig) -> str:
+    """Sidik jari geometri ROI warna (id, source, titik ternormalisasi). Berubah bila ROI warna
+    dipindah/diubah/ditambah/dihapus -> warna referensi lama tidak lagi berlaku."""
+    parts = []
+    for r in sorted(cfg.color_rois, key=lambda c: c.id):
+        s = cfg.sources.get(r.source)
+        if s is None or s.width <= 0 or s.height <= 0:
+            return ""
+        pts = ";".join(f"{x / s.width:.4f},{y / s.height:.4f}" for x, y in r.points())
+        parts.append(f"{r.id}|{int(r.source)}|{pts}")
+    if not parts:
+        return ""
+    return hashlib.sha1("\n".join(parts).encode("utf-8")).hexdigest()[:12]
+
+
+def color_refs_stale(cfg: LogicConfig) -> bool:
+    """True bila ada warna part tetapi geometri ROI warna sudah berbeda dari saat warna diambil."""
+    return bool(cfg.color_refs) and cfg.color_geom != color_geometry_hash(cfg)
+
+
+def load_setpoints(cfg, path=None) -> list:
+    """Isi cfg.color_rois dari JSON setpoint bersama. Return daftar peringatan.
+    JSON ada tetapi rusak -> cfg.color_rois TIDAK diubah."""
+    sizes = {k: (s.width, s.height) for k, s in cfg.sources.items()}
+    items, warns = _sp.read_setpoints(path or SETPOINT_JSON, sizes)
+    if items is None:
+        return warns
+    rois = []
+    for rid, slot, pts in items:
+        roi = ColorRoi(id=rid, role=ROLE_COLOR, rect=(0, 0, 0, 0), source=slot)
+        roi.set_poly(pts)
+        rois.append(roi)
+    cfg.color_rois = rois
+    return warns
+
+
+def save_setpoints(cfg, path=None) -> bool:
+    """Simpan cfg.color_rois ke JSON setpoint bersama (koordinat ternormalisasi)."""
+    items = []
+    for r in cfg.color_rois:
+        s = cfg.sources.get(r.source)
+        if s is None or s.width <= 0 or s.height <= 0:
+            continue
+        items.append((r.id, int(r.source), [tuple(p) for p in r.points()], (s.width, s.height)))
+    return _sp.write_setpoints(path or SETPOINT_JSON, items)
+
 
 def validate(cfg: LogicConfig):
     """Return (errors, warnings). Error = tidak boleh disimpan."""
@@ -204,6 +279,27 @@ def validate(cfg: LogicConfig):
     for slot, s in sorted(cfg.sources.items()):
         if s.model and not Path(s.model).exists():
             warnings.append(f"S{slot}: file model tidak ditemukan ({s.model}).")
+    for r in cfg.color_rois:
+        x1, y1, x2, y2 = r.rect
+        s = cfg.sources.get(r.source)
+        # Validasi model dihapus karena ColorRoi sekarang hanya menyimpan koordinat
+        if (x2 - x1) < MIN_ROI_PX or (y2 - y1) < MIN_ROI_PX:
+            errors.append(f"ROI warna '{r.id}' terlalu kecil (< {MIN_ROI_PX}px).")
+        if s is None:
+            errors.append(f"ROI warna '{r.id}': source {r.source} tidak ada.")
+        elif s.width <= 0 or s.height <= 0:
+            errors.append(f"ROI warna '{r.id}': ukuran frame source {r.source} belum diketahui.")
+        elif x1 < 0 or y1 < 0 or x2 > s.width or y2 > s.height:
+            errors.append(f"ROI warna '{r.id}' keluar dari frame source {r.source}.")
+    color_ids = {r.id for r in cfg.color_rois}
+    orphan = sorted(set(cfg.color_refs) - color_ids)
+    if orphan:
+        warnings.append("Warna part tanpa ROI warna (diabaikan): " + ", ".join(orphan))
+    if color_refs_stale(cfg):
+        warnings.append("ROI warna berubah sejak warna part diambil; ambil ulang warna part.")
+    elif cfg.color_refs and not color_ids.issubset(cfg.color_refs):
+        warnings.append("ROI warna belum punya warna part: "
+                        + ", ".join(sorted(color_ids - set(cfg.color_refs))))
     e2, w2 = check_config(cfg)
     return errors + e2, warnings + w2
 
@@ -214,6 +310,7 @@ def adapt_to_frame(cfg: LogicConfig, slot: int, fw: int, fh: int, mirror: bool) 
     if s is None or not (fw and fh):
         return notes
     rois = cfg.rois_of(slot)
+    rois = rois + [c for c in cfg.color_rois if c.source == slot]
     if s.width and s.height:
         if s.mirror != bool(mirror):
             W = s.width
@@ -294,7 +391,19 @@ def save_logic_xml(path, cfg: LogicConfig):
         el.set("tag", r.tag)
         el.set("description", r.description.strip())
         _write_geom(el, r, cfg)
+    if cfg.color_rois and not SETPOINT_JSON.exists():   # setpoint ada di JSON bersama
+        ce = ET.SubElement(root, "color_samples")
+        for r in cfg.color_rois:
+            el = ET.SubElement(ce, "color_roi")
+            _write_geom(el, r, cfg)
+    if cfg.color_refs:
+        cpe = cprof.profile_to_element(cprof.ModelProfile("", dict(cfg.color_refs)))
+        cpe.set("geom", cfg.color_geom)
+        root.append(cpe)
 
+    cp_el = ET.SubElement(root, "color_params")
+    cp_el.set("dwell", f"{float(cfg.color_params.get('dwell', 5.0)):g}")
+    cp_el.set("min_ratio", f"{float(cfg.color_params.get('min_ratio', 0.6)):g}")
     if cfg.program.strip():
         ET.SubElement(root, "program").text = cfg.program.strip("\n")
     mem = ET.SubElement(root, "memory")
@@ -404,6 +513,32 @@ def load_logic_xml(path) -> LogicConfig:
     if seq is not None:
         rows = sorted(seq.findall("roi"), key=lambda e: int(e.get("order", 0) or 0))
         cfg.sequence = [_read_roi(e, ROLE_SEQ, cfg) for e in rows]
+    
+    # --- PERBAIKAN: Logika LOAD color_models yang benar ---
+    ce = root.find("color_samples")
+    if ce is None:
+        ce = root.find("color_models")  # Fallback untuk file XML lama
+        
+    if ce is not None:
+        for e in ce.findall("color_roi"):
+            b = _read_roi(e, ROLE_COLOR, cfg)
+            cfg.color_rois.append(ColorRoi(
+                id=b.id, role=ROLE_COLOR, rect=b.rect, source=b.source, poly=b.poly
+            ))
+                
+    if SETPOINT_JSON.exists():      # setpoint warna dipakai bersama semua model (menggantikan <color_samples>)
+        load_setpoints(cfg)
+    cpe = root.find(cprof.XML_TAG)          # warna part model ini (<color_properties>)
+    if cpe is not None:
+        cfg.color_refs = dict(cprof.profile_from_element(cpe, "").refs)
+        cfg.color_geom = cpe.get("geom", "")
+    cpx = root.find("color_params")         # dwell / min cocok
+    if cpx is not None:
+        try:
+            cfg.color_params = {"dwell": float(cpx.get("dwell", 5.0)),
+                                "min_ratio": float(cpx.get("min_ratio", 0.6))}
+        except (TypeError, ValueError):
+            pass
     mem = root.find("memory")
     if mem is not None:
         for m in mem.findall("alias"):
@@ -457,8 +592,6 @@ def open_program_in_ld(parent, cfg: LogicConfig, on_applied=None):
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Dialog properti ROI
 # ═══════════════════════════════════════════════════════════════════════════════
-
-
 def ask_roi_properties(parent, title, class_names, is_sequence, init=None, default_conf=0.25):
     """Dialog modal. Return dict(classes, conf, tag, description) atau None."""
     names = list(class_names)
@@ -781,6 +914,7 @@ class LogicEditorPanel(ttk.Frame):
         ROLE_OUTPUT: (30, 130, 240),
         TAG_MANDATORY: (255, 120, 30),
         TAG_EXPECTED: (240, 200, 40),
+        ROLE_COLOR: (200, 80, 255),
     }
     HANDLE_R = 6
     DRAG_PX = 6          # geseran minimal (px preview) agar dianggap drag kotak, bukan klik titik
@@ -798,7 +932,11 @@ class LogicEditorPanel(ttk.Frame):
                  get_live: Optional[Callable] = None,
                  transport: Optional["VideoTransport"] = None,
                  on_select_source: Optional[Callable] = None,
-                 on_sources_changed: Optional[Callable] = None):
+                 on_sources_changed: Optional[Callable] = None,
+                 get_frame: Optional[Callable] = None,
+                 get_slot_frame: Optional[Callable] = None,
+                 overlay=None,
+                 get_model_names: Callable[[], list] = lambda: []):     # slot -> frame BGR / None
         
         super().__init__(parent)
         self._preview = preview_widget
@@ -818,6 +956,15 @@ class LogicEditorPanel(ttk.Frame):
         self._last_scrub = 0.0
         self._key_ids: list = []
         self.get_live = get_live
+        self.get_frame = get_frame
+        self.get_slot_frame = get_slot_frame
+        self._pick = None
+        self.overlay = overlay
+        self.get_model_names = get_model_names
+        self._sel_obj = None
+        self._osyncing = False
+        self._obj_last = (0.0, 0.0)
+        self._color_dlg = None
         self.cfg = LogicConfig()
         self._dirty = False
         self._armed: Optional[str] = None
@@ -953,6 +1100,10 @@ class LogicEditorPanel(ttk.Frame):
             side="left", fill="x", expand=True, padx=(0, 2))
         ttk.Button(mb, text="Tanpa model", command=self._clear_model).pack(
             side="left", fill="x", expand=True)
+        rrow = ttk.Frame(src_box)
+        rrow.pack(fill="x", pady=(4, 0))
+        ttk.Button(rrow, text="🔄 Ganti Source (ROI & model tetap)",
+                   command=self._replace_source).pack(fill="x", ipady=2)
         brow = ttk.Frame(src_box)
         brow.pack(fill="x", pady=(4, 0))
         ttk.Button(brow, text="＋ Add Source", command=self._add_source_dialog).pack(
@@ -969,6 +1120,8 @@ class LogicEditorPanel(ttk.Frame):
         self._btn_out = ttk.Button(main_box, command=lambda: self._arm(ROLE_OUTPUT))
         self._btn_out.pack(fill="x", ipady=2)
 
+        ttk.Button(ui, text="🎨 Definisi Warna Part…",
+                   command=self._open_color_parts).pack(fill="x", pady=(0, 6), ipady=2)
         seq_box = ttk.LabelFrame(ui, text="2. Sequence ROI (berurutan)", padding=6)
         seq_box.pack(fill="x", pady=(0, 6))
         self._btn_seq = ttk.Button(seq_box, text="＋ Tambah Sequence ROI",
@@ -1008,6 +1161,68 @@ class LogicEditorPanel(ttk.Frame):
 
         ttk.Button(self._bottom, text="⚙ Logika / Program…",
                    command=self._open_logic_settings).pack(fill="x", pady=(0, 6), ipady=2)
+        col_box = ttk.LabelFrame(ui, text="3. Setpoint Warna (dipakai semua model)", padding=6)
+        col_box.pack(fill="x", pady=(0, 6))
+        self._btn_col = ttk.Button(col_box, text="+ Tambah Setpoint",
+                                command=lambda: self._arm(ROLE_COLOR))
+        self._btn_col.pack(fill="x", pady=(0, 4), ipady=2)
+        crow = ttk.Frame(col_box)
+        crow.pack(fill="x")
+        self.ctree = ttk.Treeview(crow, columns=("src", "id", "info"), show="headings",
+                                height=4, selectmode="browse")
+        for col, text, w in (("src", "Src", 40), ("id", "ID", 60), ("info", "Info", 100)):
+            self.ctree.heading(col, text=text)
+            self.ctree.column(col, width=w, anchor="center")
+        self.ctree.pack(side="left", fill="x", expand=True)
+        self.ctree.bind("<<TreeviewSelect>>", self._on_ctree_select)
+        self.ctree.bind("<Delete>", lambda e: self._delete_selected())
+        prow = ttk.Frame(col_box)
+        prow.pack(fill="x", pady=(4, 0))
+        self._col_dwell = tk.StringVar(value="5")
+        self._col_min = tk.StringVar(value="60")
+        ttk.Label(prow, text="Dwell (s)").pack(side="left")
+        ent_d = ttk.Entry(prow, textvariable=self._col_dwell, width=5)
+        ent_d.pack(side="left", padx=(4, 8))
+        ttk.Label(prow, text="Min cocok %").pack(side="left")
+        ent_m = ttk.Entry(prow, textvariable=self._col_min, width=5)
+        ent_m.pack(side="left", padx=(4, 0))
+        for ent in (ent_d, ent_m):
+            ent.bind("<Return>", self._apply_color_params)
+            ent.bind("<FocusOut>", self._apply_color_params)
+        ttk.Label(col_box, text="Model aktif hanya berganti saat IDLE, setelah dwell.",
+                  foreground="#777777", wraplength=270).pack(anchor="w", pady=(4, 0))
+        obj_box = ttk.LabelFrame(ui, text="4. Objek Uji (overlay)", padding=6)
+        obj_box.pack(fill="x", pady=(0, 6))
+        self._btn_obj = ttk.Button(obj_box, text="+ Tambah Objek",
+                                   command=lambda: self._arm(ROLE_OBJ))
+        self._btn_obj.pack(fill="x", pady=(0, 4), ipady=2)
+        orow = ttk.Frame(obj_box)
+        orow.pack(fill="x")
+        self.otree = ttk.Treeview(orow, columns=("name", "src", "fill"), show="headings",
+                                  height=4, selectmode="browse")
+        for col, text, w in (("name", "Nama", 70), ("src", "Src", 40), ("fill", "Isi", 90)):
+            self.otree.heading(col, text=text)
+            self.otree.column(col, width=w, anchor="center")
+        self.otree.pack(side="left", fill="x", expand=True)
+        self.otree.bind("<<TreeviewSelect>>", self._on_otree_select)
+        self.otree.bind("<Delete>", lambda e: self._obj_delete())
+        frow = ttk.Frame(obj_box)
+        frow.pack(fill="x", pady=(4, 0))
+        ttk.Label(frow, text="Isi:").pack(side="left")
+        self._obj_fill = ttk.Combobox(frow, state="readonly", width=12, values=[])
+        self._obj_fill.pack(side="left", padx=(4, 4))
+        self._obj_fill.bind("<<ComboboxSelected>>", self._obj_apply_fill)
+        ttk.Button(frow, text="Hapus", command=self._obj_delete).pack(side="left", fill="x", expand=True)
+        ttk.Button(obj_box, text="🎨 Warna objek…", command=self._obj_pick_color).pack(
+            fill="x", pady=(4, 0))
+        ttk.Button(obj_box, text="💧 Eyedropper objek", command=self._obj_eyedrop).pack(
+            fill="x", pady=(2, 0))
+        ttk.Label(obj_box, text="Objek menutupi piksel yang dibaca deteksi warna. Seret objek di preview "
+                                "untuk menggeser. Isi = model (warna part ditampilkan di ROI yang tertutup). "
+                                "Tersimpan otomatis di config/test_objects.json.",
+                  foreground="#777777", wraplength=270).pack(anchor="w", pady=(4, 0))
+        if self.overlay is None:
+            self._btn_obj.config(state="disabled")
         self._hint_var = tk.StringVar(value="")
         ttk.Label(self._bottom, textvariable=self._hint_var, wraplength=270,
                   foreground="#555555").pack(anchor="w", pady=(0, 6))
@@ -1171,7 +1386,7 @@ class LogicEditorPanel(ttk.Frame):
         """Tombol gambar (Enter/Backspace/Esc): aktif HANYA saat mode gambar menyala dan fokus
         bukan di kolom teks; selain itu dibiarkan lewat supaya tombol biasa tidak terganggu."""
         def handler(event):
-            if not self._armed:
+            if not (self._armed or self._pick is not None):
                 return None
             # hanya kolom teks sungguhan yang dikecualikan (TButton tidak: fokus sering tertinggal
             # di tombol "Gambar ROI" yang baru diklik)
@@ -1321,7 +1536,7 @@ class LogicEditorPanel(ttk.Frame):
 
     def _hit(self, mx, my):
         """(roi, aksi, indeks): aksi 'vertex' = titik terpilih ke-i, 'move' = di dalam bentuk."""
-        rois = self.cfg.rois_of(self._slot)
+        rois = self._slot_rois()
         order = sorted(reversed(rois), key=lambda r: r.id != self._sel_id)  # terpilih dulu
         rr = self.HANDLE_R + self.HIT_MARGIN
         for r in order:
@@ -1337,12 +1552,17 @@ class LogicEditorPanel(ttk.Frame):
     def _on_press(self, event):
         mx, my = self._pos(event)
         self._moved = False
+        if self._pick is not None:
+            self._do_pick(mx, my)
+            return "break"
         if self._armed:
             self._action = "draw"
             self._drag_origin = (mx, my)
             self._drag_rect = None
             return "break"
         roi, action, corner = self._hit(mx, my)
+        if action != "vertex" and self._obj_press(mx, my):
+            return "break"
         self._select(roi.id if roi else None)
         if roi is None:
             self._action = None
@@ -1356,6 +1576,9 @@ class LogicEditorPanel(ttk.Frame):
 
     def _on_drag(self, event):
         mx, my = self._pos(event)
+        if self._action == "obj":
+            self._obj_drag_to(mx, my)
+            return "break"
         if self._action == "draw":
             if self._poly_pts:                    # sedang menyusun polygon: drag diabaikan
                 return "break"
@@ -1387,6 +1610,11 @@ class LogicEditorPanel(ttk.Frame):
         return "break"
 
     def _on_release(self, event):
+        if self._action == "obj":
+            self._action = None
+            if self.overlay is not None:
+                self.overlay.save()
+            return "break"
         if self._action == "draw":
             rect, self._drag_rect, self._action = self._drag_rect, None, None
             w, h = (rect[2] - rect[0], rect[3] - rect[1]) if rect else (0, 0)
@@ -1457,6 +1685,8 @@ class LogicEditorPanel(ttk.Frame):
             return False                           # tidak ada perubahan nyata
         self._apply_shape(roi, pts)
         self._mark_dirty()
+        if roi.role == ROLE_COLOR:
+            self._save_setpoints()
         return True
 
     def _insert_vertex(self, roi, i, q):
@@ -1503,6 +1733,9 @@ class LogicEditorPanel(ttk.Frame):
             self._say(f"{len(self._poly_pts)} titik." if self._poly_pts else "Titik habis.")
 
     def _cancel_draw(self):
+        if self._pick is not None:
+            self.cancel_pick()
+            return
         if self._poly_pts:
             self._poly_pts, self._cursor = [], None
             self._say("Polygon dibatalkan. Klik titik lagi, atau Esc sekali lagi untuk keluar.")
@@ -1578,6 +1811,130 @@ class LogicEditorPanel(ttk.Frame):
             if idx is not None:
                 self.add_source("camera", str(idx))
 
+    def _replace_source(self):
+        """Ganti kind/device/nama source pada slot ini. ROI, setpoint warna, dan model TETAP."""
+        cfg, slot = self.cfg, self._slot
+        s = cfg.sources.get(slot)
+        if s is None:
+            messagebox.showinfo("Ganti Source", "Belum ada source. Klik ＋ Add Source dulu.",
+                                parent=self)
+            return
+        n_roi = len(cfg.rois_of(slot))
+        n_col = len([c for c in cfg.color_rois if c.source == slot])
+
+        top = tk.Toplevel(self.winfo_toplevel())
+        top.title(f"Ganti Source S{slot}")
+        top.resizable(False, False)
+        top.transient(self.winfo_toplevel())
+        top.grab_set()
+        body = ttk.Frame(top, padding=12)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(body, text=f"Slot S{slot} — hanya sumbernya yang diganti.",
+                  font=("Arial", 10, "bold")).pack(anchor="w")
+        ttk.Label(body, justify="left", foreground="#2e7d32",
+                  text=f"Tetap dipertahankan:\n"
+                       f"  • {n_roi} ROI (Input/Output/Sequence) + {n_col} setpoint warna\n"
+                       f"  • Model: {Path(s.model).name if s.model else 'tanpa model'}"
+                  ).pack(anchor="w", pady=(2, 6))
+
+        kind = tk.StringVar(value=s.kind)
+        dev = tk.StringVar(value=str(s.device))
+        name = tk.StringVar(value=s.name)
+
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text="Jenis", width=8).pack(side="left")
+        ttk.Radiobutton(row, text="Kamera", variable=kind, value="camera").pack(side="left")
+        ttk.Radiobutton(row, text="Video", variable=kind, value="video").pack(side="left", padx=(8, 0))
+
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text="Device", width=8).pack(side="left")
+        ent = ttk.Entry(row, textvariable=dev, width=44)
+        ent.pack(side="left", fill="x", expand=True)
+
+        def _browse():
+            if kind.get() == "video":
+                p = filedialog.askopenfilename(
+                    parent=top, title="Pilih video",
+                    filetypes=[("Video", "*.mp4 *.avi *.mov *.mkv *.wmv *.flv *.webm"),
+                               ("Semua file", "*.*")])
+                if p:
+                    dev.set(p)
+                    if not name.get().strip() or name.get() == s.name:
+                        name.set(Path(p).name)
+            else:
+                idx = simpledialog.askinteger("Kamera", "Indeks kamera (0, 1, ...):",
+                                              minvalue=0, parent=top)
+                if idx is not None:
+                    dev.set(str(idx))
+                    name.set(f"Kamera {idx}")
+
+        ttk.Button(row, text="…", width=3, command=_browse).pack(side="left", padx=(4, 0))
+
+        row = ttk.Frame(body)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text="Nama", width=8).pack(side="left")
+        ttk.Entry(row, textvariable=name, width=44).pack(side="left", fill="x", expand=True)
+
+        ttk.Label(body, foreground="#777777", wraplength=430, justify="left",
+                  text="Kamera = angka indeks (0, 1, …). Video = path file.\n"
+                       "Bila resolusi sumber baru berbeda, ROI menyesuaikan otomatis; "
+                       "warna part mungkin perlu diambil ulang (geom berubah)."
+                  ).pack(anchor="w", pady=(4, 0))
+        err = ttk.Label(body, text="", foreground="#c62828", wraplength=430)
+        err.pack(anchor="w", pady=(6, 0))
+
+        def _ok(_=None):
+            k = kind.get()
+            d = dev.get().strip()
+            if not d:
+                err.config(text="Device wajib diisi.")
+                return
+            if k == "camera":
+                try:
+                    if int(d) < 0:
+                        raise ValueError
+                except ValueError:
+                    err.config(text="Indeks kamera harus angka bulat >= 0.")
+                    return
+                d = str(int(d))
+            elif not Path(d).exists():
+                err.config(text="File video tidak ditemukan.")
+                return
+            dup = [t for t, o in sorted(cfg.sources.items())
+                   if t != slot and o.kind == k and str(o.device) == d]
+            if dup and not messagebox.askyesno(
+                    "Ganti Source",
+                    f"S{dup[0]} sudah memakai device yang sama ({d}).\nTetap lanjutkan?",
+                    parent=top):
+                return
+            nm = name.get().strip() or (Path(d).name if k == "video" else f"Kamera {d}")
+            changed = (k, d) != (s.kind, str(s.device))
+            s.kind, s.device, s.name = k, d, nm
+            if changed:
+                self._sources_changed()      # mark dirty + buka ulang source di main.py
+                self._say(f"S{slot}: sumber diganti ke {k} {d}. "
+                          f"{n_roi} ROI + {n_col} setpoint dan model dipertahankan.")
+            else:
+                self._mark_dirty()
+                self._say(f"S{slot}: nama sumber diperbarui.")
+            self._refresh()
+            top.destroy()
+
+        btns = ttk.Frame(body)
+        btns.pack(fill="x", pady=(10, 0))
+        ttk.Button(btns, text="Ganti", width=10, command=_ok).pack(side="left")
+        ttk.Button(btns, text="Batal", width=8, command=top.destroy).pack(side="left", padx=(6, 0))
+        top.bind("<Return>", _ok)
+        top.bind("<Escape>", lambda e: top.destroy())
+        top.update_idletasks()
+        x = self.winfo_rootx() + max(0, (self.winfo_width() - top.winfo_reqwidth()) // 2)
+        y = self.winfo_rooty() + max(0, (self.winfo_height() - top.winfo_reqheight()) // 3)
+        top.geometry(f"+{x}+{y}")
+        ent.focus_set()
+        top.wait_window()
     def _remove_source(self):
         cfg, slot = self.cfg, self._slot
         if slot not in cfg.sources:
@@ -1591,6 +1948,7 @@ class LogicEditorPanel(ttk.Frame):
         if cfg.output and cfg.output.source == slot:
             cfg.output = None
         cfg.sequence = [r for r in cfg.sequence if r.source != slot]
+        cfg.color_rois = [c for c in cfg.color_rois if c.source != slot]
         new = {}
         for s in sorted(cfg.sources):
             if s == slot:
@@ -1601,6 +1959,9 @@ class LogicEditorPanel(ttk.Frame):
         for r in cfg.all_rois():
             if r.source > slot:
                 r.source -= 1
+        for c in cfg.color_rois:
+            if c.source > slot:
+                c.source -= 1
         cfg.sources = new
         self._sources_changed()
         self._activate(min(slot, len(new)) or 1)
@@ -1614,7 +1975,7 @@ class LogicEditorPanel(ttk.Frame):
         if not (fw and fh):
             messagebox.showinfo("Logic Editor", f"Source S{self._slot} belum menghasilkan frame.")
             return
-        if not (self.cfg.sources[self._slot].model or "").strip():
+        if role not in (ROLE_COLOR, ROLE_OBJ) and not (self.cfg.sources[self._slot].model or "").strip():
             messagebox.showwarning(
                 "Logic Editor",
                 f"S{self._slot} tidak punya model, jadi tidak bisa diberi ROI.\n\n"
@@ -1625,7 +1986,7 @@ class LogicEditorPanel(ttk.Frame):
         if self._armed and self._video_active() and not self.transport.is_paused():
             self.transport.set_paused(True)        # frame diam saat menggambar
         self._preview.config(cursor="crosshair" if self._armed else "arrow")
-        label = {ROLE_INPUT: "Input", ROLE_OUTPUT: "Output", ROLE_SEQ: "Sequence ROI"}
+        label = {ROLE_INPUT: "Input", ROLE_OUTPUT: "Output", ROLE_SEQ: "Sequence ROI", ROLE_COLOR: "ROI Warna", ROLE_OBJ: "Objek Uji"}
         self._say(f"{label[role]}: drag = kotak, atau klik titik demi titik = polygon "
                   "(Enter / klik dua kali = selesai). Klik tombol yang sama untuk batal." if self._armed else "")
         self._refresh()
@@ -1646,6 +2007,12 @@ class LogicEditorPanel(ttk.Frame):
         rect = tuple(int(v) for v in poly_bbox(pts))
         role = self._armed
         self._disarm()
+        if role == ROLE_OBJ:
+            self._finish_obj(pts)
+            return
+        if role == ROLE_COLOR:
+            self._finish_color(pts, rect)
+            return
         existing = {ROLE_INPUT: self.cfg.input, ROLE_OUTPUT: self.cfg.output}.get(role)
         title = {ROLE_INPUT: "ROI Input", ROLE_OUTPUT: "ROI Output",
                  ROLE_SEQ: f"Sequence ROI {len(self.cfg.sequence) + 1}"}[role]
@@ -1676,9 +2043,286 @@ class LogicEditorPanel(ttk.Frame):
         self._mark_dirty()
         self._refresh()
 
+    def _finish_color(self, pts, rect):
+        roi = ColorRoi(self.cfg.next_color_id(), ROLE_COLOR, rect, source=self._slot)
+        if not is_axis_rect(pts):
+            roi.set_poly(pts)
+        s = self.cfg.sources[self._slot]
+        s.width, s.height = self.get_frame_size()
+        s.mirror = bool(self.get_mirror())
+        self.cfg.color_rois.append(roi)
+        self._save_setpoints()
+        self._sel_id = roi.id
+        self._mark_dirty()
+        self._refresh()
+        self._say(f"ROI sampling warna '{roi.id}' dibuat. Koordinat disimpan.")
+
+    # ── Objek uji (overlay) ────────────────────────────────────────────────
+
+    def _finish_obj(self, pts):
+        if self.overlay is None:
+            return
+        try:
+            name = self.overlay.add(self._slot, pts, self.get_frame_size())
+        except ValueError as e:
+            self._say(f"Objek gagal dibuat: {e}")
+            return
+        self.overlay.save()
+        self._sel_obj = name
+        self._refresh()
+        self._say(f"Objek '{name}' dibuat. Seret di preview untuk menggeser; pilih isinya (model) di daftar.")
+
+    def _refresh_objs(self):
+        if self.overlay is None:
+            return
+        self._osyncing = True
+        try:
+            self.otree.delete(*self.otree.get_children())
+            for n in self.overlay.names():
+                o = self.overlay.objects[n]
+                fill = o.model or ("RGB" if o.bgr is not None else "abu-abu")
+                self.otree.insert("", "end", iid=n, values=(n, f"S{o.slot}", fill))
+            if self._sel_obj not in self.overlay.objects:
+                self._sel_obj = None
+            if self._sel_obj:
+                self.otree.selection_set(self._sel_obj)
+            self._obj_fill.config(values=["(abu-abu)"] + list(self.get_model_names()))
+            o = self.overlay.objects.get(self._sel_obj) if self._sel_obj else None
+            self._obj_fill.set((o.model or ("(warna)" if o.bgr is not None else "(abu-abu)")) if o else "")
+        finally:
+            self._osyncing = False
+
+    def _sync_obj_fill(self):
+        """Perbarui kotak 'Isi' sesuai objek terpilih. TIDAK menyentuh daftar (aman dipanggil dari event)."""
+        o = self.overlay.objects.get(self._sel_obj) if (self.overlay and self._sel_obj) else None
+        self._obj_fill.set((o.model or ("(warna)" if o.bgr is not None else "(abu-abu)")) if o else "")
+
+    def _on_otree_select(self, _=None):
+        # Handler event: jangan bangun ulang daftar / selection_set di sini (memicu event lagi = loop tak berujung).
+        if self._osyncing or self.overlay is None:
+            return
+        sel = self.otree.selection()
+        new = sel[0] if sel else None
+        if new == self._sel_obj:
+            self._sync_obj_fill()
+            return
+        self._sel_obj = new
+        o = self.overlay.objects.get(new) if new else None
+        if o is not None and o.slot != self._slot:
+            self._activate(o.slot, keep_sel=True)
+        self._sync_obj_fill()
+
+    def _obj_pick_color(self):
+        """Beri objek terpilih warna sendiri (menggantikan isi model/abu-abu)."""
+        if self.overlay is None or self._sel_obj not in self.overlay.objects:
+            self._say("Pilih objek di daftar dulu.")
+            return
+        from tkinter import colorchooser
+        o = self.overlay.objects[self._sel_obj]
+        init = None
+        if o.bgr is not None:
+            b, g, r = o.bgr
+            init = f"#{r:02x}{g:02x}{b:02x}"
+        res = colorchooser.askcolor(color=init, parent=self.winfo_toplevel(), title=f"Warna {self._sel_obj}")
+        if not res or res[0] is None:
+            return
+        r, g, b = (int(round(v)) for v in res[0])
+        self.overlay.set_fill(self._sel_obj, model="", bgr=(b, g, r))
+        self.overlay.save()
+        self._refresh_objs()
+        self._say(f"Warna {self._sel_obj}: RGB({r}, {g}, {b}). Dibaca program sebagai bagian dari piksel kamera.")
+
+    def _obj_eyedrop(self):
+        """Warna objek uji = warna titik yang diklik di preview."""
+        if self.overlay is None or self._sel_obj not in self.overlay.objects:
+            self._say("Pilih objek di daftar dulu.")
+            return
+        name = self._sel_obj
+
+        def got(bgr):
+            if name in self.overlay.objects:
+                self.overlay.set_fill(name, model="", bgr=bgr)
+                self.overlay.save()
+                self._refresh_objs()
+
+        self.start_pick(got)
+
+    def _obj_apply_fill(self, _=None):
+        if self.overlay is None or self._sel_obj not in self.overlay.objects:
+            return
+        v = self._obj_fill.get()
+        gray = v in ("", "(abu-abu)")
+        self.overlay.set_fill(self._sel_obj, model="" if gray else v)
+        if gray:
+            self.overlay.objects[self._sel_obj].bgr = None
+        self.overlay.save()
+        self._refresh_objs()
+
+    def _obj_delete(self):
+        if self.overlay is None or self._sel_obj not in self.overlay.objects:
+            return
+        self.overlay.remove(self._sel_obj)
+        self.overlay.save()
+        self._sel_obj = None
+        self._refresh_objs()
+
+    def _obj_press(self, mx, my) -> bool:
+        """Klik pada objek uji: pilih + mulai menggeser. True bila mengenai objek."""
+        if self.overlay is None:
+            return False
+        fw, fh = self.get_frame_size()
+        if not (fw and fh):
+            return False
+        fx, fy = mx * self._sx, my * self._sy
+        n = self.overlay.hit_test(self._slot, fx, fy, fw, fh)
+        if n is None:
+            return False
+        self.overlay.bring_front(n)
+        self._sel_obj = n
+        self._action = "obj"
+        self._obj_last = (fx, fy)
+        if tuple(self.otree.selection()) != (n,):
+            self._osyncing = True
+            try:
+                self.otree.selection_set(n)
+            finally:
+                self.after_idle(lambda: setattr(self, "_osyncing", False))
+        self._sync_obj_fill()
+        return True
+
+    def _obj_drag_to(self, mx, my):
+        fw, fh = self.get_frame_size()
+        fx, fy = mx * self._sx, my * self._sy
+        lx, ly = self._obj_last
+        if self.overlay is not None and self._sel_obj in self.overlay.objects:
+            self.overlay.move(self._sel_obj, fx - lx, fy - ly, fw, fh)
+        self._obj_last = (fx, fy)
+
+    def _draw_objects(self, frame):
+        if self.overlay is None:
+            return
+        fw, fh = self.get_frame_size()
+        if not (fw and fh):
+            return
+        for n in self.overlay.names(self._slot):
+            o = self.overlay.objects[n]
+            if not o.visible:
+                continue
+            pts = [(int(x / self._sx), int(y / self._sy)) for x, y in o.points_for(fw, fh)]
+            sel = n == self._sel_obj
+            col = (0, 255, 255) if sel else (255, 255, 255)
+            cv2.polylines(frame, [np.array(pts, np.int32).reshape(-1, 1, 2)], True,
+                          col, 3 if sel else 1, cv2.LINE_AA)
+            x1, y1 = min(pts, key=lambda p: (p[1], p[0]))
+            cv2.putText(frame, f"OBJ:{n}", (x1 + 3, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(frame, f"OBJ:{n}", (x1 + 3, y1 + 16), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                        col, 1, cv2.LINE_AA)
+
+    def _save_setpoints(self):
+        ok = save_setpoints(self.cfg)
+        self._say(f"Setpoint tersimpan di {SETPOINT_JSON.name} (dipakai semua model). Bila posisi berubah, "
+                  "ambil ulang warna di tiap model." if ok else f"Gagal menyimpan {SETPOINT_JSON.name}.")
+
+    # ── Eyedropper: ambil warna dari satu titik di preview ─────────────────
+
+    def start_pick(self, on_pick, on_cancel=None):
+        """Klik satu titik di preview -> on_pick((B, G, R)). Esc = batal (on_cancel)."""
+        self._pick = (on_pick, on_cancel)
+        self._preview.config(cursor="tcross")
+        self._say("Eyedropper: klik titik di preview untuk mengambil warna (Esc = batal).")
+
+    def cancel_pick(self):
+        if self._pick is None:
+            return
+        _, oc = self._pick
+        self._pick = None
+        self._preview.config(cursor="arrow")
+        self._say("Eyedropper dibatalkan.")
+        if oc:
+            oc()
+
+    def _do_pick(self, mx, my):
+        fr = self.get_slot_frame(self._slot) if self.get_slot_frame else None
+        if fr is None:
+            self._say("Source belum punya frame.")
+            return
+        fx, fy = int(round(mx * self._sx)), int(round(my * self._sy))
+        h, w = fr.shape[:2]
+        if not (0 <= fx < w and 0 <= fy < h):
+            self._say("Klik di dalam gambar.")
+            return
+        patch = fr[max(0, fy - 2):fy + 3, max(0, fx - 2):fx + 3].reshape(-1, 3)
+        bgr = tuple(int(v) for v in np.median(patch, axis=0))
+        cb, _ = self._pick
+        self._pick = None
+        self._preview.config(cursor="arrow")
+        self._say(f"Warna diambil: RGB({bgr[2]}, {bgr[1]}, {bgr[0]})")
+        cb(bgr)
+
+    def _slot_rois(self):
+        return self.cfg.rois_of(self._slot) + [c for c in self.cfg.color_rois if c.source == self._slot]
+
+    def _sync_color_params(self):
+        p = self.cfg.color_params
+        self._col_dwell.set(f"{float(p.get('dwell', 5.0)):g}")
+        self._col_min.set(f"{float(p.get('min_ratio', 0.6)) * 100:g}")
+
+    def _apply_color_params(self, _=None):
+        try:
+            dw = max(0.5, float(self._col_dwell.get().replace(",", ".")))
+            mr = min(1.0, max(0.1, float(self._col_min.get().replace(",", ".")) / 100.0))
+        except ValueError:
+            self._sync_color_params()
+            return
+        new = {"dwell": dw, "min_ratio": mr}
+        if new != self.cfg.color_params:
+            self.cfg.color_params = new
+            self._mark_dirty()
+        self._sync_color_params()
+
+    def _open_color_parts(self):
+        """Dialog definisi warna part untuk model = file XML aktif."""
+        if not self.cfg.color_rois:
+            messagebox.showinfo("Definisi Warna Part",
+                                "Belum ada ROI warna. Buat dulu lewat '+ Tambah Setpoint' (bagian 3).",
+                                parent=self)
+            return
+        if self.get_slot_frame is None:
+            messagebox.showerror("Definisi Warna Part",
+                                 "get_slot_frame belum disambungkan dari main.py.", parent=self)
+            return
+        dlg = self._color_dlg
+        if dlg is not None and dlg.winfo_exists():
+            dlg.lift()
+            return
+        self._color_dlg = ColorPartDialog(self, self)
+
+
+    def _on_ctree_select(self, _=None):
+        if self._syncing:
+            return
+        sel = self.ctree.selection()
+        if not sel:
+            return
+        self._sel_id = sel[0]
+        self.tree.selection_remove(*self.tree.selection())
+        r = self.cfg.find(self._sel_id)
+        if r is not None and r.source != self._slot:
+            self._activate(r.source, keep_sel=True)
+        else:
+            self._update_buttons()
+
+    def _edit_color(self, r):
+        self._say(f"ROI '{r.id}' terpilih. Geser titik sudut untuk mengubah koordinat sampling.")
+        # Koordinat diedit langsung via mouse (drag vertex), tidak perlu dialog properti.
+
     def _edit_selected(self):
         r = self.cfg.find(self._sel_id)
         if r is None:
+            return
+        if r.role == ROLE_COLOR:
+            self._edit_color(r)
             return
         res = ask_roi_properties(self.winfo_toplevel(), f"Edit {r.id}", self._class_names(),
                                  r.role == ROLE_SEQ, init=r, default_conf=r.conf)
@@ -1692,6 +2336,19 @@ class LogicEditorPanel(ttk.Frame):
         self._refresh()
 
     def _delete_selected(self):
+        c = self.cfg.find(self._sel_id)
+        if c is not None and c.role == ROLE_COLOR:
+            if messagebox.askyesno("Hapus ROI", f"Hapus ROI warna '{c.id}'?"):
+                was_ok = not color_refs_stale(self.cfg)
+                self.cfg.color_rois.remove(c)
+                self.cfg.color_refs.pop(c.id, None)
+                self._save_setpoints()
+                if was_ok:                      # sisa warna part masih berlaku; sinkronkan hash
+                    self.cfg.color_geom = color_geometry_hash(self.cfg)
+                self._sel_id = None
+                self._mark_dirty()
+                self._refresh()
+            return
         r = self.cfg.find(self._sel_id)
         if r is None or r.role != ROLE_SEQ:
             return
@@ -1724,7 +2381,11 @@ class LogicEditorPanel(ttk.Frame):
         if self._syncing:
             return
         sel = self.tree.selection()
+        if not sel and any(c.id == self._sel_id for c in self.cfg.color_rois):
+            return
         self._sel_id = sel[0] if sel else None
+        if sel:
+            self.ctree.selection_remove(*self.ctree.selection())
         self._update_buttons()
         r = self.cfg.find(self._sel_id)
         if r is not None and r.source != self._slot:
@@ -1732,6 +2393,7 @@ class LogicEditorPanel(ttk.Frame):
 
     def _refresh(self):
         self._refresh_tree()
+        self._refresh_objs()
         self._update_buttons()
         self._dirty_var.set("● belum disimpan" if self._dirty else "")
         self._file_var.set(f"File: {self.xml_path.name}")
@@ -1802,7 +2464,16 @@ class LogicEditorPanel(ttk.Frame):
                 self.tree.insert("", "end", iid=cfg.output.id, tags=("output",),
                                  values=("OUT", f"S{cfg.output.source}", "output", "Taruh barang",
                                          f"{cfg.output.conf:.2f}", self._chk_text(cfg.output.id)))
-            if self._sel_id and self.tree.exists(self._sel_id):
+            self.ctree.delete(*self.ctree.get_children())
+            for c in cfg.color_rois:
+                info = "Polygon" if len(c.poly) >= 3 else "Kotak"
+                self.ctree.insert("", "end", iid=c.id,
+                                values=(f"S{c.source}", c.id, info))
+            if self._sel_id and self.ctree.exists(self._sel_id):
+                self.ctree.selection_set(self._sel_id)
+            if self._sel_id and any(c.id == self._sel_id for c in cfg.color_rois):
+                pass
+            elif self._sel_id and self.tree.exists(self._sel_id):
                 self.tree.selection_set(self._sel_id)
             else:
                 self._sel_id = None
@@ -1826,7 +2497,9 @@ class LogicEditorPanel(ttk.Frame):
         self._btn_up.config(state="normal" if is_seq and idx > 0 else "disabled")
         self._btn_down.config(state="normal" if is_seq and idx < len(cfg.sequence) - 1 else "disabled")
         self._btn_edit.config(state="normal" if r else "disabled")
-        self._btn_del.config(state="normal" if is_seq else "disabled")
+        self._btn_del.config(state="normal" if (is_seq or (r is not None and r.role == ROLE_COLOR)) else "disabled")
+        self._btn_col.config(text="+ Tambah Setpoint" + ("  [aktif]" if self._armed == ROLE_COLOR else ""))
+        self._btn_obj.config(text="+ Tambah Objek" + ("  [aktif]" if self._armed == ROLE_OBJ else ""))
 
     def _say_once(self, text):
         if not self._hint_var.get():
@@ -2083,6 +2756,9 @@ class LogicEditorPanel(ttk.Frame):
         self._dirty = False
         if self.on_sources_changed:
             self.on_sources_changed(cfg.sources)
+        self._sync_color_params()
+        if cfg.color_rois and not SETPOINT_JSON.exists():   # migrasi: XML lama -> JSON bersama
+            self._save_setpoints()
         self._activate(1)
         self._say(f"Dimuat: {path.name}")
         return True
@@ -2106,8 +2782,9 @@ class LogicEditorPanel(ttk.Frame):
         """Gambar semua ROI di atas frame preview (RGB, sudah di-resize)."""
         if not self._attached:
             return frame
+        self._draw_objects(frame)
         seq_no = {r.id: i for i, r in enumerate(self.cfg.sequence, 1)}
-        for r in self.cfg.rois_of(self._slot):
+        for r in self._slot_rois():
             color = self.COLORS[r.role if r.role != ROLE_SEQ else r.tag]
             sel = r.id == self._sel_id
             editing = sel and self._edit_pts is not None
@@ -2124,7 +2801,8 @@ class LogicEditorPanel(ttk.Frame):
             elif r.role == ROLE_OUTPUT:
                 label = "OUT"
             else:
-                label = f"{seq_no[r.id]}:{'M' if r.tag == TAG_MANDATORY else 'E'}"
+                label = (f"C:{r.id}" if r.role == ROLE_COLOR
+                         else f"{seq_no[r.id]}:{'M' if r.tag == TAG_MANDATORY else 'E'}")
             ty = y1 - 5 if y1 > 18 else y1 + 16
             cv2.putText(frame, label, (x1 + 3, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
                         (0, 0, 0), 3, cv2.LINE_AA)
@@ -2140,6 +2818,440 @@ class LogicEditorPanel(ttk.Frame):
 # ═══════════════════════════════════════════════════════════════════════════════
 #  Mode uji mandiri (argparse) — tanpa main.py
 # ═══════════════════════════════════════════════════════════════════════════════
+
+
+class ColorPartDialog(tk.Toplevel):
+    """Definisi warna part. Model = file XML aktif (nama model = nama file, mis. K1AL.xml -> K1AL).
+    Warna tiap ROI warna diambil dari beberapa frame live lalu disimpan di cfg.color_refs."""
+    FRAMES = 30
+    INTERVAL_MS = 100
+
+    def __init__(self, parent, panel):
+        super().__init__(parent)
+        self.panel = panel
+        self.title("Definisi Warna Part")
+        self.resizable(False, False)
+        self._caps = {}
+        self._cap_rois = {}
+        self._n = 0
+        self._job = None
+        self._prog = tk.StringVar(value="")
+        self._tol_vars = {}
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        name = Path(panel.xml_path).stem
+        ttk.Label(self, text=f"Model / part:  {name}", font=("Segoe UI", 11, "bold")).pack(
+            anchor="w", padx=10, pady=(10, 0))
+        ttk.Label(self, text="Pasang part model ini, pastikan semua ROI warna melihatnya, lalu ambil warna.\n"
+                             "Satu file XML = satu model. Ulangi di file XML model lain.",
+                  foreground="#666666").pack(anchor="w", padx=10, pady=(0, 6))
+        self._body = ttk.Frame(self)
+        self._body.pack(fill="x", padx=10)
+        ttk.Label(self, textvariable=self._prog, foreground="#555555", wraplength=520).pack(
+            anchor="w", padx=10, pady=(6, 0))
+        bar = ttk.Frame(self)
+        bar.pack(fill="x", padx=10, pady=10)
+        self._btn_all = ttk.Button(bar, text="Ambil Semua Warna", command=self._capture_all)
+        self._btn_all.pack(side="left", ipady=2)
+        ttk.Button(bar, text="Tutup", command=self._close).pack(side="right", ipady=2)
+        self._rebuild()
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    # ── tampilan ───────────────────────────────────────────────────────────
+    def _rebuild(self):
+        for w in self._body.winfo_children():
+            w.destroy()
+        self._tol_vars = {}
+        cfg = self.panel.cfg
+        stale = color_refs_stale(cfg)
+        for c, t in enumerate(("ROI", "Src", "Warna", "Lab (L, a, b)", "Toleransi", "Status", "")):
+            ttk.Label(self._body, text=t, foreground="#777777").grid(row=0, column=c, padx=4, sticky="w")
+        for i, r in enumerate(sorted(cfg.color_rois, key=lambda c: c.id), 1):
+            ref = cfg.color_refs.get(r.id)
+            ttk.Label(self._body, text=r.id).grid(row=i, column=0, padx=4, pady=2, sticky="w")
+            ttk.Label(self._body, text=f"S{r.source}").grid(row=i, column=1, padx=4)
+            sw = tk.Label(self._body, width=4, relief="solid", borderwidth=1)
+            sw.grid(row=i, column=2, padx=4)
+            if ref is None:
+                sw.config(bg="#dddddd")
+                ttk.Label(self._body, text="-").grid(row=i, column=3, padx=4)
+                status = "belum diambil"
+            else:
+                b, g, rr = cprof.lab_to_bgr(ref.lab)
+                sw.config(bg=f"#{rr:02x}{g:02x}{b:02x}")
+                ttk.Label(self._body, text=f"{ref.lab[0]:.0f}, {ref.lab[1]:.0f}, {ref.lab[2]:.0f}").grid(
+                    row=i, column=3, padx=4)
+                var = tk.StringVar(value=f"{ref.tol:.1f}")
+                self._tol_vars[r.id] = var
+                ent = ttk.Entry(self._body, textvariable=var, width=6)
+                ent.grid(row=i, column=4, padx=4)
+                ent.bind("<Return>", lambda e, rid=r.id: self._set_tol(rid))
+                ent.bind("<FocusOut>", lambda e, rid=r.id: self._set_tol(rid))
+                status = "⚠ ROI berubah, ambil ulang" if stale else "✓"
+                if ref.noisy:
+                    status += "  ⚠ area tidak seragam"
+                nd, ni = len(ref.detect_colors()), len(ref.ignore_colors())
+                if nd > 1 or ni:
+                    status += f"  ({nd} deteksi, {ni} abaikan)"
+            ttk.Label(self._body, text=status).grid(row=i, column=5, padx=4, sticky="w")
+            row = ttk.Frame(self._body)
+            row.grid(row=i, column=6, padx=4)
+            ttk.Button(row, text="Ambil", width=6, command=lambda rid=r.id: self._capture([rid])).pack(side="left")
+            ttk.Button(row, text="Hapus", width=6, command=lambda rid=r.id: self._remove(rid)).pack(side="left", padx=(2, 0))
+            ttk.Button(row, text="Warna…", width=7, command=lambda rid=r.id: self._edit_colors(rid)).pack(side="left", padx=(2, 0))
+
+    def _edit_colors(self, rid):
+        if self._busy():
+            return
+        ColorSetDialog(self, self.panel, rid)
+
+    def _busy(self) -> bool:
+        return self._job is not None
+
+    # ── edit kecil ─────────────────────────────────────────────────────────
+    def _set_tol(self, rid):
+        ref = self.panel.cfg.color_refs.get(rid)
+        var = self._tol_vars.get(rid)
+        if ref is None or var is None:
+            return
+        try:
+            v = float(var.get().replace(",", "."))
+        except ValueError:
+            var.set(f"{ref.tol:.1f}")
+            return
+        v = min(60.0, max(1.0, v))
+        if abs(v - ref.tol) > 1e-6:
+            ref.tol = v
+            self.panel._mark_dirty()
+        var.set(f"{ref.tol:.1f}")
+
+    def _remove(self, rid):
+        if self._busy():
+            return
+        if self.panel.cfg.color_refs.pop(rid, None) is not None:
+            self.panel._mark_dirty()
+        self._rebuild()
+
+    # ── pengambilan warna ──────────────────────────────────────────────────
+    def _capture_all(self):
+        self._capture([r.id for r in self.panel.cfg.color_rois])
+
+    def _capture(self, ids):
+        if self._busy():
+            return
+        p = self.panel
+        all_ids = {r.id for r in p.cfg.color_rois}
+        if color_refs_stale(p.cfg) and set(ids) != all_ids:
+            messagebox.showwarning(
+                "Definisi Warna Part",
+                "ROI warna sudah berubah sejak warna terakhir diambil.\n"
+                "Gunakan 'Ambil Semua Warna' agar semua konsisten.", parent=self)
+            return
+        rois = {r.id: r for r in p.cfg.color_rois if r.id in ids}
+        for r in rois.values():
+            s = p.cfg.sources.get(r.source)
+            fr = p.get_slot_frame(r.source)
+            if fr is None:
+                messagebox.showerror("Definisi Warna Part",
+                                     f"Source S{r.source} belum punya frame.", parent=self)
+                return
+            if s is None or s.width <= 0 or (fr.shape[1], fr.shape[0]) != (s.width, s.height):
+                messagebox.showerror(
+                    "Definisi Warna Part",
+                    f"Ukuran frame S{r.source} ({fr.shape[1]}x{fr.shape[0]}) berbeda dari ukuran "
+                    f"saat ROI digambar. Gambar ulang ROI warna pada frame ini.", parent=self)
+                return
+        self._cap_rois = rois
+        self._caps = {rid: cprof.RefCapture(rid) for rid in rois}
+        self._n = 0
+        self._btn_all.state(["disabled"])
+        self._tick()
+
+    def _tick(self):
+        p = self.panel
+        for rid, roi in self._cap_rois.items():
+            fr = p.get_slot_frame(roi.source)
+            if fr is not None:
+                self._caps[rid].add(fr, roi.points())
+        self._n += 1
+        self._prog.set(f"Mengambil warna... {self._n}/{self.FRAMES}  (jaga part tetap terpasang)")
+        if self._n < self.FRAMES:
+            self._job = self.after(self.INTERVAL_MS, self._tick)
+        else:
+            self._job = None
+            self._finish()
+
+    def _finish(self):
+        p = self.panel
+        for rid in self._caps:
+            p.cfg.color_refs.pop(rid, None)
+        bad = []
+        for rid, cap in self._caps.items():
+            ref = cap.finish() if cap.n_frames >= self.FRAMES // 2 else None
+            if ref is None:
+                bad.append(rid)
+            else:
+                p.cfg.color_refs[rid] = ref
+        p.cfg.color_geom = color_geometry_hash(p.cfg)
+        p._mark_dirty()
+        noisy = [rid for rid in self._caps if rid in p.cfg.color_refs and p.cfg.color_refs[rid].noisy]
+        msg = f"Selesai: {len(self._caps) - len(bad)} ROI. Klik Simpan (💾) di editor agar masuk ke XML."
+        if bad:
+            msg += f"  Gagal: {', '.join(bad)} (frame tidak cukup)."
+        if noisy:
+            msg += f"  Area tidak seragam: {', '.join(noisy)} (perkecil ROI atau pilih bagian yang rata)."
+        self._prog.set(msg)
+        self._btn_all.state(["!disabled"])
+        self._rebuild()
+
+    def _close(self):
+        if self._job is not None:
+            try:
+                self.after_cancel(self._job)
+            except Exception:
+                pass
+            self._job = None
+        self.panel._color_dlg = None
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+
+
+MAX_COLORS_PER_LIST = 5      # batas warna Deteksi dan batas warna Abaikan (masing-masing)
+
+
+class ColorSetDialog(tk.Toplevel):
+    """Daftar warna sebuah area (setpoint) milik model ini: DETEKSI dan ABAIKAN.
+    Penilaian: piksel ber-warna ABAIKAN dikeluarkan lebih dulu, lalu dihitung porsi sisanya yang
+    cocok dengan salah satu warna DETEKSI."""
+
+    def __init__(self, owner, panel, rid):
+        super().__init__(owner)
+        self.owner, self.panel, self.rid = owner, panel, rid
+        self.title(f"Warna area {rid}")
+        self.resizable(False, False)
+        self.transient(owner)
+        ref = panel.cfg.color_refs.get(rid)
+        self.detect = [[tuple(l), float(t)] for l, t in ref.detect_colors()] if ref else []
+        self.ignore = [[tuple(l), float(t)] for l, t in ref.ignore_colors()] if ref else []
+        self._sigma = ref.sigma if ref else (0.0, 0.0, 0.0)
+        self._trees = {}
+        self._sel = None                       # (kunci, indeks) baris terpilih
+        self._tol_new = tk.StringVar(value="10")
+        self._tol_sel = tk.StringVar(value="")
+        self._msg = tk.StringVar(value="")
+
+        ttk.Label(self, text="Urutan penilaian: piksel ber-warna ABAIKAN dikeluarkan lebih dulu, lalu dihitung "
+                             "porsi piksel sisanya yang cocok dengan warna DETEKSI mana pun. Bila sebuah warna "
+                             "ada di kedua daftar, ABAIKAN menang.",
+                  wraplength=440, foreground="#555555").pack(anchor="w", padx=10, pady=(10, 4))
+        for key, title in (("detect", "Deteksi (dihitung)"), ("ignore", "Abaikan (dikeluarkan)")):
+            self._build_list(key, title)
+
+        row = ttk.Frame(self)
+        row.pack(fill="x", padx=10, pady=(4, 0))
+        ttk.Label(row, text="Toleransi warna baru (dE):").pack(side="left")
+        ttk.Entry(row, textvariable=self._tol_new, width=6).pack(side="left", padx=(4, 12))
+        ttk.Label(row, text="Toleransi baris terpilih:").pack(side="left")
+        ent = ttk.Entry(row, textvariable=self._tol_sel, width=6)
+        ent.pack(side="left", padx=(4, 4))
+        ent.bind("<Return>", lambda e: self._apply_tol())
+        ttk.Button(row, text="Set", width=5, command=self._apply_tol).pack(side="left")
+        ttk.Label(self, textvariable=self._msg, foreground="#555555", wraplength=440).pack(
+            anchor="w", padx=10, pady=(6, 0))
+        ttk.Button(self, text="Tutup", command=self._close).pack(anchor="e", padx=10, pady=10)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._refresh()
+        try:
+            self.wait_visibility()
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    # ── tampilan ───────────────────────────────────────────────────────────
+    def _build_list(self, key, title):
+        box = ttk.LabelFrame(self, text=title, padding=6)
+        box.pack(fill="x", padx=10, pady=(4, 0))
+        tree = ttk.Treeview(box, columns=("hex", "tol"), show="headings", height=4, selectmode="browse")
+        tree.heading("hex", text="Warna")
+        tree.heading("tol", text="Toleransi")
+        tree.column("hex", width=150, anchor="center")
+        tree.column("tol", width=80, anchor="center")
+        sb = ttk.Scrollbar(box, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="x", expand=True)
+        sb.pack(side="left", fill="y")
+        tree.bind("<<TreeviewSelect>>", lambda e, k=key: self._on_sel(k))
+        self._trees[key] = tree
+        btns = ttk.Frame(box)
+        btns.pack(side="left", padx=(8, 0))
+        for text, cmd in (("+ Picker…", lambda k=key: self._add_picker(k)),
+                          ("+ Eyedropper", lambda k=key: self._eyedrop(k)),
+                          ("+ Dari area", lambda k=key: self._add_from_area(k)),
+                          ("Hapus", lambda k=key: self._remove(k))):
+            ttk.Button(btns, text=text, width=13, command=cmd).pack(fill="x", pady=1)
+
+    @staticmethod
+    def _hex(lab):
+        b, g, r = cprof.lab_to_bgr(lab)
+        return f"#{r:02x}{g:02x}{b:02x}", (r * 299 + g * 587 + b * 114) / 1000
+
+    def _refresh(self):
+        self._sel = None
+        self._tol_sel.set("")
+        for key in ("detect", "ignore"):
+            tree = self._trees[key]
+            tree.delete(*tree.get_children())
+            for i, (lab, tol) in enumerate(getattr(self, key)):
+                hx, lum = self._hex(lab)
+                tag = f"{key}{i}"
+                tree.tag_configure(tag, background=hx, foreground="#000000" if lum > 140 else "#ffffff")
+                tree.insert("", "end", iid=str(i), values=(hx.upper(), f"{tol:.1f}"), tags=(tag,))
+        if not self.detect:
+            self._msg.set("Minimal 1 warna Deteksi; tanpa itu area ini dianggap belum didefinisikan "
+                          "(daftar Abaikan tetap diingat selama dialog terbuka).")
+        else:
+            self._msg.set(f"{len(self.detect)} deteksi, {len(self.ignore)} abaikan "
+                          f"(maks. {MAX_COLORS_PER_LIST} per daftar).")
+
+    def _on_sel(self, key):                    # JANGAN bangun ulang daftar di sini (memicu event lagi)
+        sel = self._trees[key].selection()
+        if not sel:
+            return
+        self._sel = (key, int(sel[0]))
+        other = self._trees["ignore" if key == "detect" else "detect"]
+        if other.selection():
+            other.selection_remove(*other.selection())
+        self._tol_sel.set(f"{getattr(self, key)[self._sel[1]][1]:.1f}")
+
+    # ── ubah data ──────────────────────────────────────────────────────────
+    def _new_tol(self) -> float:
+        try:
+            return min(60.0, max(1.0, float(self._tol_new.get().replace(",", "."))))
+        except ValueError:
+            return 10.0
+
+    def _full(self, key) -> bool:
+        """True (dan beri pesan) bila daftar `key` sudah mencapai batas."""
+        if len(getattr(self, key)) >= MAX_COLORS_PER_LIST:
+            self._msg.set(f"Daftar penuh: maksimal {MAX_COLORS_PER_LIST} warna per daftar. Hapus satu dulu.")
+            return True
+        return False
+
+    def _add_bgr(self, key, bgr):
+        if self._full(key):
+            return
+        lab = tuple(float(v) for v in cprof.bgr_to_lab(np.array([bgr], np.uint8))[0])
+        getattr(self, key).append([lab, self._new_tol()])
+        self._commit()
+        self._refresh()
+
+    def _add_picker(self, key):
+        if self._full(key):
+            return
+        from tkinter import colorchooser
+        res = colorchooser.askcolor(parent=self, title="Pilih warna")
+        if res and res[0] is not None:
+            r, g, b = (int(round(v)) for v in res[0])
+            self._add_bgr(key, (b, g, r))
+
+    def _add_from_area(self, key):
+        if self._full(key):
+            return
+        p = self.panel
+        roi = p.cfg.find(self.rid)
+        fr = p.get_slot_frame(roi.source) if (roi is not None and p.get_slot_frame) else None
+        px = cprof.roi_pixels(fr, roi.points(), None) if fr is not None else None
+        if px is None:
+            self._msg.set("Area belum punya frame / di luar frame.")
+            return
+        self._add_bgr(key, tuple(int(v) for v in np.median(px, axis=0)))
+
+    def _remove(self, key):
+        if self._sel is None or self._sel[0] != key:
+            self._msg.set("Pilih baris di daftar itu dulu.")
+            return
+        del getattr(self, key)[self._sel[1]]
+        self._commit()
+        self._refresh()
+
+    def _apply_tol(self):
+        if self._sel is None:
+            return
+        try:
+            v = min(60.0, max(1.0, float(self._tol_sel.get().replace(",", "."))))
+        except ValueError:
+            return
+        key, i = self._sel
+        getattr(self, key)[i][1] = v
+        self._commit()
+        self._refresh()
+
+    # ── eyedropper ─────────────────────────────────────────────────────────
+    def _hide(self):
+        for w in (self, self.owner):
+            try:
+                w.grab_release()
+            except tk.TclError:
+                pass
+            w.withdraw()
+
+    def _show(self):
+        self.owner.deiconify()
+        self.deiconify()
+        self.lift()
+        try:
+            self.grab_set()
+        except tk.TclError:
+            pass
+
+    def _eyedrop(self, key):
+        if self._full(key):
+            return
+        p = self.panel
+        self._hide()
+
+        def got(bgr):
+            self._show()
+            self._add_bgr(key, bgr)
+
+        p.start_pick(got, self._show)
+
+    # ── simpan ke cfg ──────────────────────────────────────────────────────
+    def _commit(self):
+        cfg = self.panel.cfg
+        was_stale = color_refs_stale(cfg)
+        if not self.detect:
+            cfg.color_refs.pop(self.rid, None)
+        else:
+            (lab0, tol0), rest = self.detect[0], self.detect[1:]
+            old = cfg.color_refs.get(self.rid)
+            sigma = old.sigma if (old is not None and tuple(old.lab) == tuple(lab0)) else (0.0, 0.0, 0.0)
+            cfg.color_refs[self.rid] = cprof.ColorRef(
+                self.rid, tuple(lab0), tuple(sigma), float(tol0),
+                more=[(tuple(l), float(t)) for l, t in rest],
+                ignore=[(tuple(l), float(t)) for l, t in self.ignore])
+        if not was_stale:
+            cfg.color_geom = color_geometry_hash(cfg)
+        self.panel._mark_dirty()
+
+    def _close(self):
+        try:
+            self.grab_release()
+        except tk.TclError:
+            pass
+        self.destroy()
+        try:
+            self.owner._rebuild()
+            self.owner.grab_set()
+        except tk.TclError:
+            pass
 
 
 def _standalone():
@@ -2247,3 +3359,11 @@ def _standalone():
 
 if __name__ == "__main__":
     _standalone()
+# OVERLAY_PATCH_APPLIED
+# OVERLAY_FREEZE_FIXED
+# REALISTIC_PATCH_APPLIED
+# SETPOINT_PATCH_APPLIED
+# COLOR_REFS_LOAD_FIXED
+# COLOR_LISTS_PATCH_APPLIED
+# COLOR_LIMIT_PATCH_APPLIED
+# REPLACE_SOURCE_PATCH_APPLIED

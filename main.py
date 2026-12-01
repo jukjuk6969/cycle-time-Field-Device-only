@@ -33,6 +33,12 @@ from logic_editor import load_logic_xml, validate as validate_logic, LogicEditor
 from datetime import datetime, timedelta, timezone
 import urllib.error
 from source_hub import SourceHub
+from color_detector import ColorDetector, load_profiles, rois_from_cfg
+from overlay_objects import OverlayStore
+from confidence_table import build_table as build_confidence_table
+from model_autoload import resolve_autoload
+from idle_gate import is_idle as _is_idle_state
+from color_layer_compare import ColorLayerCompare
 from tile_view import compose, canvas_size, fixed_cell, grid_for, layout_meta, rec_cell
 
 try:
@@ -44,6 +50,7 @@ except ImportError:
     YOLO_AVAILABLE = False
 
 from video_recorder import VideoRecorder
+import video_metadata as _vm
 from api_sender import ApiSender
 from storage_manager import StorageManager, VIDEOS_DIR
 from logic_cycle_engine import LogicCycleEngine
@@ -135,7 +142,7 @@ def parse_master_input(host_text: str, port_text: str):
         h, p_txt = h.rsplit(":", 1)
     h = h.strip()
     if not h:
-        raise ValueError("IP / hostname master wajib diisi.")
+        raise ValueError("Master IP / hostname is required.")
     try:
         ipaddress.ip_address(h)
     except ValueError:
@@ -144,9 +151,9 @@ def parse_master_input(host_text: str, port_text: str):
     try:
         port = int(p_txt) if p_txt else DEFAULT_MASTER[1]
     except ValueError:
-        raise ValueError("Port harus berupa angka.")
+        raise ValueError("Port must be a number.")
     if not (1 <= port <= 65535):
-        raise ValueError("Port harus 1–65535.")
+        raise ValueError("Port must be 1–65535.")
     return h, port
 
 
@@ -988,7 +995,7 @@ class CTMonitorApp:
         self._shift_ok = 0
         self._shift_anom = 0
         self._var_anom_count = tk.StringVar(value="0")
-        self._var_server   = tk.StringVar(value="Menghubungkan...")
+        self._var_server   = tk.StringVar(value="Connecting...")
         _u = urlparse(args.endpoint)
         self._var_master_ip = tk.StringVar(value=_u.hostname or "")
         self._var_master_port = tk.StringVar(value=str(_u.port or DEFAULT_MASTER[1]))
@@ -999,16 +1006,16 @@ class CTMonitorApp:
         self.fps = tk.IntVar(value=24)
         self.format_var = tk.StringVar(value="mp4 (H.264)")
         self.mirror_var = tk.BooleanVar(value=False)
-        self.status_var = tk.StringVar(value="Kamera belum dibuka")
+        self.status_var = tk.StringVar(value="Camera not opened")
         self.record_status_var = tk.StringVar(value="READY")
         self.timer_var = tk.StringVar(value="00:00:00")
         self.folder_var = tk.StringVar(value=self.output_dir)
-        self.photo_count_var = tk.StringVar(value="Foto: 0")
+        self.photo_count_var = tk.StringVar(value="Photos: 0")
         self._photo_count = 0
-        self.model_info_var = tk.StringVar(value="Belum ada source")
+        self.model_info_var = tk.StringVar(value="No source yet")
         self.conf_var = tk.DoubleVar(value=0.25)
         self._roi_min_conf = 1.0
-        self.det_count_var = tk.StringVar(value="Deteksi: 0")
+        self.det_count_var = tk.StringVar(value="Detections: 0")
         self._class_vars: dict[str, tk.BooleanVar] = {}
         self._saved_disabled_classes: set[str] = set()
         self._tracked_classes: set[str] = set()
@@ -1018,6 +1025,30 @@ class CTMonitorApp:
         self._var_preset = tk.StringVar(value="")
         self._var_logic = tk.StringVar(value="—")
         self._var_short_lim = tk.StringVar(value="—")
+        self.color_det = ColorDetector()
+        self._color_sig = None
+        self._color_sig_t = 0.0
+        self._color_warned = set()
+        self._color_na = None
+        self.overlay = OverlayStore(Path(__file__).parent / "config" / "test_objects.json")
+        for _w in self.overlay.load():
+            logger.warning(f"[Overlay] {_w}")
+        self._ov_drag = None            # (nama, x, y) saat objek digeser di preview
+        self._view_geom = None          # (rw, rh, fw, fh) preview single-view terakhir
+        self._ov_sel = None             # objek terpilih di preview (untuk tombol panah)
+        self._ov_hover = None           # nama objek di bawah kursor
+        self._ov_save_job = None        # debounce simpan test_objects.json
+        self._tile_geom = None          # geometri tile untuk hit-test objek
+        self.color_det.on_change = self._on_color_model
+        self._var_color_model = tk.StringVar(value="-")
+        
+        # Color Layer Compare
+        self.color_compare = ColorLayerCompare(
+            compare_path=Path(__file__).parent / "config" / "color-layer-compare.xml",
+            preset_dir=PRESET_DIR
+        )
+        self.color_compare.on_change = self._on_color_layer_compare
+        self.color_compare.load()
         self.sysmon = SystemMonitor(interval=1.0)
         self.sysmon.start()
         self._var_cpu = tk.StringVar(value="—")
@@ -1026,6 +1057,7 @@ class CTMonitorApp:
         self._var_proc_ram = tk.StringVar(value="—")
         self._var_gpu = tk.StringVar(value="—")
         self._roi_editor = None
+        self._model_select = "manual"   # "manual" | "auto" (dipilih di Dev Mode)
         self._mode = "dev"              # "dev" | "production"
         self._startup_mode = "dev"      # dibaca dari setup_state.json
         self._build_ui()
@@ -1082,25 +1114,25 @@ class CTMonitorApp:
                 if not (1 <= port <= 65535):
                     raise ValueError
             except ValueError:
-                messagebox.showerror("Transport", "Port UDP harus angka 1-65535 (kosong = otomatis).")
+                messagebox.showerror("Transport", "UDP port must be a number 1-65535 (empty = auto).")
                 return
         if not fd_slave_api.set_transport(mode, port):
-            messagebox.showerror("Transport", "Gagal menyimpan pengaturan transport.")
+            messagebox.showerror("Transport", "Failed to save transport settings.")
             return
         eff = f" (port UDP {fd_slave_api.get_udp_port()})" if mode == "udp" else ""
         self.root_status.config(
-            text=f"Kirim status via {mode.upper()}{eff} - berlaku dalam beberapa detik")
+            text=f"Send status via {mode.upper()}{eff} - takes effect in a few seconds")
         logger.info(f"[Transport] {mode.upper()}{eff}")
     def _reconnect_server(self):
         if self._server_lock.locked():
             return
         self._reconnect_btn.config(state="disabled")
-        self.root_status.config(text="Reconnect ke server...")
+        self.root_status.config(text="Reconnecting to server...")
         logger.info("[Server] Reconnect manual diminta")
         threading.Thread(target=self._init_server, daemon=True).start()
     def _apply_master_target(self):
         if self._server_lock.locked():
-            self.root_status.config(text="Koneksi sedang berjalan, tunggu sebentar...")
+            self.root_status.config(text="Connection in progress, please wait...")
             return
         try:
             host, port = parse_master_input(self._var_master_ip.get(),
@@ -1155,12 +1187,12 @@ class CTMonitorApp:
         if self._resync_busy:
             return
         if not (self.args.line and self.args.station_no):
-            messagebox.showwarning("Sync Video", "Identitas stasiun belum diketahui.")
+            messagebox.showwarning("Sync Video", "Station identity is unknown.")
             return
         self._resync_busy = True
         base_url = self.args.endpoint.replace("/api/cycle", "")
         line, st = self.args.line, self.args.station_no
-        self.root_status.config(text="Sync video: memulai...")
+        self.root_status.config(text="Sync video: starting...")
 
         def say(t):
             self._ui(lambda: self.root_status.config(text=t))
@@ -1169,19 +1201,19 @@ class CTMonitorApp:
             try:
                 out = video_sync.sync_all(base_url, line, st, force=False, min_age=0.0, say=say)
                 if out is None:
-                    say("Sync video: sedang berjalan (otomatis), coba lagi sebentar lagi")
+                    say("Sync video: running (auto), try again shortly")
                     return
                 r, s = out["resend"] or {}, out["sizes"] or {}
                 if "error" in r:
-                    say(f"Sync video: kirim ulang gagal ({r['error']}) | ukuran {s.get('ok', 0)} OK")
+                    say(f"Sync video: resend failed ({r['error']}) | size {s.get('ok', 0)} OK")
                     return
-                say(f"Sync video selesai: {r.get('sent', 0)} dikirim ulang | "
-                    f"{r.get('known', 0)} sudah ada | {r.get('no_file', 0)} file hilang | "
-                    f"{r.get('failed', 0)} gagal | ukuran {s.get('ok', 0)} OK, "
-                    f"{s.get('not_found', 0)} belum ada di server")
+                say(f"Sync video finished: {r.get('sent', 0)} resent | "
+                    f"{r.get('known', 0)} already exist | {r.get('no_file', 0)} files missing | "
+                    f"{r.get('failed', 0)} failed | size {s.get('ok', 0)} OK, "
+                    f"{s.get('not_found', 0)} not found on server")
             except Exception as e:
                 logger.error(f"[VideoSync] error: {e}", exc_info=True)
-                say(f"Sync video gagal: {e}")
+                say(f"Sync video failed: {e}")
             finally:
                 self._resync_busy = False
 
@@ -1228,7 +1260,7 @@ class CTMonitorApp:
         self._ui( lambda: self._var_line.set(str(cfg["line"])))
         self._ui( lambda: self._var_name.set(cfg.get("name") or "—"))
         self._ui( lambda: self.root_status.config(
-            text="Server offline — pakai identitas tersimpan, rekaman lokal tetap jalan"))
+            text="Server offline — using cached identity, local recording continues"))
         logger.warning(f"[FD] Server offline — identitas dari cache: "
                        f"ST{cfg['station_id']} L{cfg['line']}")
 
@@ -1236,7 +1268,7 @@ class CTMonitorApp:
         base_url = self.args.endpoint.replace("/api/cycle", "")
         verified_sio = None
         try:
-            self._ui(lambda: self._var_server.set("Menghubungkan..."))
+            self._ui(lambda: self._var_server.set("Connecting..."))
             self._ui(lambda: self._server_indicator.config(fg="#888"))
 
             # Bersihkan koneksi lama (jika ada)
@@ -1267,7 +1299,7 @@ class CTMonitorApp:
                     verified_sio.disconnect()
                 except Exception:
                     pass
-                self._ui(lambda: self._var_server.set("IP TIDAK TERDAFTAR"))
+                self._ui(lambda: self._var_server.set("IP NOT REGISTERED"))
                 self._ui(lambda: self._server_indicator.config(fg="#e53935"))
                 return
 
@@ -1323,17 +1355,17 @@ class CTMonitorApp:
             _u = urlparse(base_url)
             remember_master(_u.hostname, _u.port or DEFAULT_MASTER[1])
             self._server_disconnected_since = None
-            self._ui(lambda: self._var_server.set("Terhubung ✓"))
+            self._ui(lambda: self._var_server.set("Connected ✓"))
             self._ui(lambda: self._server_indicator.config(fg="#4caf50"))
-            self._ui(lambda: self.root_status.config(text="Server terhubung ✓"))
+            self._ui(lambda: self.root_status.config(text="Server connected ✓"))
             logger.info("[Server] Inisialisasi selesai ✓")
 
         except SystemExit:
             self._apply_cached_identity()
-            self._ui(lambda: self._var_server.set("GAGAL KONEK"))
+            self._ui(lambda: self._var_server.set("CONNECTION FAILED"))
             self._ui(lambda: self._server_indicator.config(fg="#e53935"))
             self._ui(lambda: self.root_status.config(
-                text="Gagal konek server — klik Reconnect untuk coba lagi"))
+                text="Failed to connect to server — click Reconnect to try again"))
             logger.error("[Server] Koneksi gagal — fitur server dinonaktifkan")
 
     def _auth_identity(self):
@@ -1363,7 +1395,7 @@ class CTMonitorApp:
         n_digits = fd_auth.CODE_DIGITS
 
         win = tk.Toplevel(self.root)
-        win.title("CT Monitor — Login" if startup else "CT Monitor — Masuk Dev Mode")
+        win.title("CT Monitor — Login" if startup else "CT Monitor — Enter Dev Mode")
         win.resizable(False, False)
         win.attributes("-topmost", True)
         if not startup:
@@ -1372,11 +1404,11 @@ class CTMonitorApp:
 
         frm = ttk.Frame(win, padding=16)
         frm.pack(fill="both", expand=True)
-        ttk.Label(frm, text="Kode akses diperlukan",
+        ttk.Label(frm, text="Access code required",
                   font=("Arial", 12, "bold")).pack(anchor="w")
         ident_lbl = ttk.Label(frm, text="")
         ident_lbl.pack(anchor="w", pady=(4, 0))
-        ttk.Label(frm, text=f"Masukkan kode {n_digits} karakter dari FA Key Generator:").pack(
+        ttk.Label(frm, text=f"Enter {n_digits}-character code from FA Key Generator:").pack(
             anchor="w", pady=(8, 4))
         code_var = tk.StringVar()
         entry = ttk.Entry(frm, textvariable=code_var, width=10, justify="center",
@@ -1401,7 +1433,7 @@ class CTMonitorApp:
             ttk.Button(frm, text="▶  START", command=_start).pack(
                 fill="x", pady=(6, 0), ipady=4)
         elif startup:
-            ttk.Label(frm, text="Dev mode: tombol START tidak tersedia.",
+            ttk.Label(frm, text="Dev mode: START button not available.",
                       foreground="#777777").pack(pady=(4, 0))
         def _digits() -> str:
             return "".join(ch for ch in code_var.get() if ch.isalnum()).upper()
@@ -1411,7 +1443,7 @@ class CTMonitorApp:
             if not digits or fd_auth.lock_left() > 0:
                 return
             if len(digits) != n_digits:
-                msg.config(text=f"Kode harus {n_digits} karakter.")
+                msg.config(text=f"Code must be {n_digits} characters.")
                 return
             status = fd_auth.attempt(digits)
             code_var.set("")
@@ -1420,13 +1452,13 @@ class CTMonitorApp:
                 logger.info("[Auth] Login berhasil")
                 win.destroy()
             elif status == "no_key":
-                msg.config(text="File kunci stasiun (fa_station.fakey) tidak ditemukan "
+                msg.config(text="Station key file (fa_station.fakey) not found "
                                 "atau tidak valid. Hubungi admin.")
                 logger.error("[Auth] .fakey tidak ada/tidak valid")
             elif status == "invalid":
                 logger.warning("[Auth] Kode salah")
                 if fd_auth.lock_left() == 0:
-                    msg.config(text=f"Kode salah. Sisa percobaan: {fd_auth.fails_left()}.")
+                    msg.config(text=f"Wrong code. Attempts left: {fd_auth.fails_left()}.")
 
         def _on_change(*_):
             cur = code_var.get()
@@ -1441,13 +1473,13 @@ class CTMonitorApp:
                 return
             line, station = self._auth_identity()
             ident_lbl.config(
-                text=f"Stasiun: Line {line} / Station {station}"
-                if (line and station) else "Stasiun: belum diketahui")
+                text=f"Station: Line {line} / Station {station}"
+                if (line and station) else "Station: unknown")
             info.config(text=f"Server: {self._var_server.get()}   |   "
-                             f"Jam FD: {time.strftime('%H:%M:%S', time.gmtime())} UTC")
+                             f"FD Time: {time.strftime('%H:%M:%S', time.gmtime())} UTC")
             left = fd_auth.lock_left()
             if left > 0:
-                msg.config(text=f"Terlalu banyak percobaan. Coba lagi dalam {left} detik.")
+                msg.config(text=f"Too many attempts. Try again in {left} seconds.")
                 btn.config(state="disabled")
                 entry.config(state="disabled")
             elif str(btn.cget("state")) == "disabled":
@@ -1521,7 +1553,7 @@ class CTMonitorApp:
             tmp = SETUP_PATH.with_suffix(".tmp")
             tmp.write_text(json.dumps(state, indent=2), encoding="utf-8")
             os.replace(tmp, SETUP_PATH)
-            self.root_status.config(text="Setup disimpan (model, logic, kamera, YOLO, folder)")
+            self.root_status.config(text="Setup saved (model, logic, camera, YOLO, folder)")
             logger.info(f"[Setup] Disimpan ke {SETUP_PATH}")
         except Exception as e:
             logger.error(f"[Setup] Gagal simpan: {e}")
@@ -1539,6 +1571,10 @@ class CTMonitorApp:
             return
         if d.get("mode") in ("dev", "production"):
             self._startup_mode = d["mode"]
+        if d.get("model_select") in ("manual", "auto"):
+            self._model_select = d["model_select"]
+            if hasattr(self, "_model_select_var"):
+                self._model_select_var.set(self._model_select)
         # File XML logic (dimuat sebelum _init_logic_engine dipanggil)
         lp = d.get("logic_path")
         if lp and Path(lp) != self._logic_path:
@@ -1581,6 +1617,429 @@ class CTMonitorApp:
             self.folder_var.set(od)
         logger.info("[Setup] Dipulihkan dari setup_state.json")
 
+    def _with_overlay(self, frame, slot):
+        """Frame + objek uji (overlay). Tanpa objek untuk slot itu -> frame yang sama.
+        FALLBACK: bila overlay gagal, kembali ke frame kamera asli (tidak menjatuhkan UI/deteksi)."""
+        if frame is None:
+            return None
+        try:
+            return self.overlay.apply(frame, slot, self.color_det.rois, self.color_det.profiles)
+        except Exception as e:  # noqa: BLE001
+            if "apply" not in self._color_warned:
+                self._color_warned.add("apply")
+                logger.error(f"[Overlay] gagal diterapkan, memakai frame kamera: {e}", exc_info=True)
+            return frame
+
+    def _color_frame(self, slot):
+        """Frame yang DIBACA detektor warna: kamera yang sudah ditutup objek uji."""
+        return self._with_overlay(self.hub.frame(slot), slot)
+
+    def _model_names(self):
+        try:
+            return [p.stem for p in sorted(PRESET_DIR.glob("*.xml"))]
+        except OSError:
+            return []
+
+    def _color_sync(self):
+        """Muat ulang profil warna + ROI warna bila config / XML model / geometri berubah."""
+        now = time.monotonic()
+        if now - self._color_sig_t < 1.0:
+            return
+        self._color_sig_t = now
+        cfg = self.yolo.engine.cfg
+        if cfg is None or not cfg.color_rois:
+            if self._color_sig is not None:
+                self._color_sig = None
+                self.color_det.configure({}, {})
+            return
+        try:
+            xml_sig = tuple((p.name, p.stat().st_mtime_ns) for p in sorted(PRESET_DIR.glob("*.xml")))
+        except OSError:
+            xml_sig = ()
+        geom = tuple((r.id, int(r.source), tuple(r.points())) for r in cfg.color_rois)
+        mp = cfg.color_params or {}
+        sig = (id(cfg), xml_sig, geom, mp.get("dwell"), mp.get("min_ratio"))
+        if sig == self._color_sig:
+            return
+        self._color_sig = sig
+        profiles, warns, _ = load_profiles(PRESET_DIR, base_cfg=cfg)
+        for w in warns:
+            if w not in self._color_warned:
+                self._color_warned.add(w)
+                logger.warning(f"[Color] {w}")
+        self.color_det.configure(profiles, rois_from_cfg(cfg),
+                                 dwell=float(mp.get("dwell", 5.0)),
+                                 min_score=float(mp.get("min_ratio", 0.6)))
+        logger.info(f"[Color] profil dimuat: {sorted(profiles)}")
+
+    def _is_idle(self) -> bool:
+        """IDLE = editor tertutup, tidak ada siklus aktif, state IDLE (atau COMPLETE yang masa tahannya lewat)."""
+        return _is_idle_state(self._var_state.get(), bool(self.yolo.engine.is_cycle_active()),
+                              self._roi_editor is not None, time.time(), self._hold_state_until)
+
+    def _color_tick(self):
+        """Deteksi model by warna: hanya saat IDLE; dwell dihitung di ColorDetector."""
+        idle = self._is_idle()
+        if idle != getattr(self, "_color_idle_prev", None):
+            self._color_idle_prev = idle
+            logger.info("[Color] Pembacaan setpoint DILANJUTKAN (idle)" if idle else
+                        f"[Color] Pembacaan setpoint DIJEDA (state={self._var_state.get()})")
+        # evaluate() membaca frame HANYA bila idle; bila tidak, hanya membatalkan kandidat/dwell
+        self._color_sync()
+        self.color_det.evaluate(self._color_frame, idle)
+        d = self.color_det
+        if d.candidate and d.candidate != d.current:
+            txt = f"{d.current or '-'} -> {d.candidate} ({d.progress():.1f}/{d.dwell:.0f}s)"
+        elif idle and self._model_select == "auto" and d.rois and (not d.profiles or (d.decision is not None and d.decision.best is None)):
+            txt = self._na_text(d)
+        else:
+            txt = d.current or "-"
+        if not txt.startswith("N/A"):
+            self._color_na = None
+        self._conf_update(d, idle)
+        if self._var_color_model.get() != txt:
+            self._var_color_model.set(txt)
+
+    def _na_text(self, d):
+        """Teks N/A saat tak ada model yang cocok; status bar diberi pesan sekali per kondisi."""
+        dec = d.decision
+        if not d.profiles or dec is None:
+            why = "no color profiles yet"
+        elif dec.reason == "ambiguous":
+            why = f"ambiguous {dec.score * 100:.0f}% vs {dec.runner_up * 100:.0f}%"
+        else:
+            why = f"{dec.score * 100:.0f}% < {d.min_score * 100:.0f}%"
+        if self._color_na != why:
+            self._color_na = why
+            self.root_status.config(
+                text=f"Model not found, please select manually or recalibrate ({why})")
+        return f"N/A ({why})"
+
+    def _build_panel_confidence(self, parent):
+        self._conf_anchor = ttk.Frame(parent)
+        self._conf_anchor.pack()
+        box = ttk.LabelFrame(parent, text="CONFIDENCE MODEL (debug)", padding=6)
+        self._conf_box = box                      # tidak di-pack: tampil hanya saat Debug Mode aktif
+        self._conf_visible = False
+        self._conf_state = None
+        self._conf_cols = None
+        self._conf_head = tk.StringVar(value="")
+        ttk.Label(box, textvariable=self._conf_head, font=("Consolas", 9), justify="left",
+                  wraplength=290).pack(anchor="w")
+        self._conf_tree = ttk.Treeview(box, show="headings", height=5, selectmode="none")
+        self._conf_tree.pack(fill="x", pady=(4, 0))
+        self._conf_tree.tag_configure("win", foreground="#2e7d32")
+        self._conf_tree.tag_configure("low", foreground="#9e9e9e")
+        self._conf_tree.tag_configure("w", foreground="#1565c0")
+        ttk.Label(box, text="Sel = porsi piksel setpoint yang cocok dengan warna model. Skor = rata-rata berbobot. "
+                            "Menang bila skor >= ambang dan unggul >= margin dari peringkat 2.",
+                  foreground="#777777", wraplength=290).pack(anchor="w", pady=(4, 0))
+
+    def _conf_update(self, d, idle):
+        want = bool(getattr(self, "_debug_var", None) and self._debug_var.get())
+        if want != self._conf_visible:
+            self._conf_visible = want
+            if want:
+                self._conf_box.pack(fill="x", pady=(0, 6), after=self._conf_anchor)
+            else:
+                self._conf_box.pack_forget()
+        if not want:
+            return
+        cols, rows, head = build_confidence_table(
+            sorted(d.rois), d.live, d.decision, d.weights, d.current, d.candidate,
+            d.min_score, d.margin, d.progress(), d.dwell, idle, bool(d.profiles))
+        head = head + ("\nAuto-load: " + self._autoload_note if getattr(self, "_autoload_note", "") else "")
+        state = (tuple(cols), tuple(rows), head)
+        if state == self._conf_state:
+            return
+        self._conf_state = state
+        tree = self._conf_tree
+        if tuple(cols) != self._conf_cols:
+            tree.configure(columns=cols)
+            for i, c in enumerate(cols):
+                tree.heading(c, text=c)
+                tree.column(c, width=(64 if i == 0 else 78 if c == "status" else 44), anchor="center",
+                            stretch=(c == "status"))
+            self._conf_cols = tuple(cols)
+        tree.delete(*tree.get_children())
+        for vals, tag in rows:
+            tree.insert("", "end", values=vals, tags=((tag,) if tag else ()))
+        self._conf_head.set(head)
+
+    def _autoload_skip(self, model, why):
+        """Catat alasan XML TIDAK dimuat: log + panel Confidence (debug)."""
+        self._autoload_note = f"{model}: {why}"
+        logger.info(f"[Color] Auto-load tidak jalan ({model}): {why}")
+
+    def _on_color_model(self, model):
+        logger.info(f"[Color] Model aktif: {model}")
+        self._logger.log("MODEL", str(model))
+        self.root_status.config(text=f"Model detected: {model}")
+        # Otomatis (dipilih di Dev Mode) -> muat XML model yang terbaca, di Dev maupun Production.
+        if getattr(self, "_model_select", "manual") != "auto":
+            self._autoload_skip(model, "model selection = Manual (choose Auto in MODEL SELECTION panel, Dev Mode)")
+            return
+        if not self._is_idle():
+            # Jangan ganti XML saat tidak idle. Batalkan konfirmasi penuh: setelah idle, area setpoint
+            # dibaca ulang dari awal + dwell penuh, baru XML diganti.
+            self._autoload_skip(model, f"not idle yet (state={self._var_state.get()}); waiting for idle, then reread setpoint")
+            self.color_det.reset()
+            return
+        dec = resolve_autoload(model, PRESET_DIR, self._logic_path, load_logic_xml, validate_logic)
+        if dec.path is None:                       # FALLBACK: tidak terbaca / XML hilang -> tidak muat apa pun
+            if dec.reason == "same":
+                self._autoload_note = f"{model}: sudah aktif ({dec.detail})"
+                return
+            logger.warning(f"[Color] Auto-load dibatalkan: {dec.detail}")
+            self._autoload_skip(model, dec.detail)
+            self.root_status.config(text=f"Model {model}: {dec.detail} (nothing loaded)")
+            return
+        try:
+            ok = self._apply_logic_file(dec.path)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[Color] Auto-load gagal memuat {dec.path.name}: {e}", exc_info=True)
+            self._autoload_skip(model, f"error saat memuat {dec.path.name}: {e}")
+            self.root_status.config(text=f"Failed to load {dec.path.name}: {e}")
+            return
+        if ok:
+            self._var_preset.set(dec.path.stem)
+            self._autoload_note = f"{model}: dimuat {dec.path.name}"
+            self.root_status.config(text=f"Auto-loaded: {dec.path.stem}")
+            logger.info(f"[Color] Auto-load: {dec.path.name}")
+        else:
+            self._autoload_skip(model, f"{dec.path.name} rejected (validation/model file; see popup & log)")
+
+    # ── Objek uji: geser langsung di preview (tanpa Logic Editor) ──────────
+    def _ov_active(self) -> bool:
+        """Boleh menggeser objek bila Logic Editor tidak terbuka."""
+        var = getattr(self, "_ov_move_var", None)
+        return (self._roi_editor is None and self.overlay is not None
+                and (var is None or var.get()))
+
+    def _ov_map(self, event, slot=None):
+        """Mouse preview -> (slot, x, y, fw, fh) dalam piksel frame source.
+        slot=None : cari source di bawah kursor (None bila di luar gambar).
+        slot=diisi: paksa source itu + clamp koordinat (dipakai saat menyeret)."""
+        forced = slot is not None
+        tile = self._view_mode == "tile" and self._roi_editor is None
+        if not tile:                                   # ── single view ──
+            g = self._view_geom
+            if g is None:
+                return None
+            rw, rh, fw, fh = g
+            if not (rw and rh and fw and fh):
+                return None
+            if forced and slot != self._view_slot:
+                return None
+            slot = self._view_slot
+            ox = max(0, (self.preview.winfo_width() - rw) // 2)
+            oy = max(0, (self.preview.winfo_height() - rh) // 2)
+            x, y = event.x - ox, event.y - oy
+            if forced:
+                x, y = max(0, min(rw, x)), max(0, min(rh, y))
+            elif not (0 <= x < rw and 0 <= y < rh):
+                return None
+            return slot, x * fw / rw, y * fh / rh, fw, fh
+        g = self._tile_geom                            # ── tile ──
+        if g is None:
+            return None
+        slots, cols, cw, ch, off, iw, ih = g
+        if not (cw and ch):
+            return None
+        ox = max(0, (self.preview.winfo_width() - iw) // 2)
+        oy = max(0, (self.preview.winfo_height() - ih) // 2)
+        cx, cy = event.x - ox, event.y - oy + off
+        if forced:
+            if slot not in slots:
+                return None
+            i = slots.index(slot)
+        else:
+            if not (0 <= cx < iw and off <= cy < off + ih):
+                return None
+            i = int(cy // ch) * cols + int(cx // cw)
+            if not (0 <= i < len(slots)):
+                return None
+            slot = slots[i]
+        fw, fh = self.hub.size(slot)
+        if not (fw and fh):
+            return None
+        lx, ly = cx - (i % cols) * cw, cy - (i // cols) * ch
+        if forced:
+            lx, ly = max(0, min(cw, lx)), max(0, min(ch, ly))
+        return slot, lx * fw / cw, ly * fh / ch, fw, fh
+
+    def _ov_select(self, name):
+        self._ov_sel = name if (name and name in self.overlay.objects) else None
+
+    def _ov_save_soon(self):
+        if self._ov_save_job is not None:
+            try:
+                self.root.after_cancel(self._ov_save_job)
+            except Exception:
+                pass
+        self._ov_save_job = self.root.after(400, self._ov_save_now)
+
+    def _ov_save_now(self):
+        self._ov_save_job = None
+        try:
+            self.overlay.save()
+        except Exception as e:
+            logger.error(f"[Overlay] gagal simpan posisi: {e}")
+
+    def _ov_press(self, event):
+        self._ov_drag = None
+        if not self._ov_active():
+            return
+        p = self._ov_map(event)
+        if p is None:
+            return
+        slot, x, y, fw, fh = p
+        n = self.overlay.hit_test(slot, x, y, fw, fh)
+        self._ov_select(n)
+        if not n:
+            return
+        self.overlay.bring_front(n)
+        self._ov_drag = (n, slot, x, y)
+        self.preview.config(cursor="fleur")
+        self.root_status.config(
+            text=f"Object '{n}' (S{slot}) — drag to move; arrow = 1 px, Shift+arrow = 10 px")
+
+    def _ov_motion(self, event):
+        if not self._ov_active() or self._ov_drag is None:
+            return
+        n, slot, lx, ly = self._ov_drag
+        if n not in self.overlay.objects:
+            self._ov_drag = None
+            return
+        p = self._ov_map(event, slot=slot)
+        if p is None:
+            return
+        _, x, y, fw, fh = p
+        if x == lx and y == ly:
+            return
+        self.overlay.move(n, x - lx, y - ly, fw, fh)
+        self._ov_drag = (n, slot, x, y)
+
+    def _ov_release(self, event):
+        if self._ov_drag is None:
+            return
+        n = self._ov_drag[0]
+        self._ov_drag = None
+        self._ov_save_soon()
+        self.preview.config(cursor="fleur" if self._ov_hover else "")
+        self.root_status.config(text=f"Object '{n}' position saved")
+
+    def _ov_on_hover(self, event):
+        if not self._ov_active() or self._ov_drag is not None:
+            return
+        p = self._ov_map(event)
+        n = self.overlay.hit_test(p[0], p[1], p[2], p[3], p[4]) if p else None
+        if n == self._ov_hover:
+            return
+        self._ov_hover = n
+        self.preview.config(cursor="fleur" if n else "")
+
+    def _ov_on_leave(self, _=None):
+        self._ov_hover = None
+        if self._ov_drag is None and self._roi_editor is None:
+            self.preview.config(cursor="")
+
+    def _ov_nudge(self, event):
+        """Geser objek terpilih dengan tombol panah (Shift = 10 px)."""
+        if not self._ov_active() or self._ov_sel is None:
+            return
+        if isinstance(event.widget, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox, tk.Spinbox)):
+            return
+        d = {"Left": (-1, 0), "Right": (1, 0), "Up": (0, -1), "Down": (0, 1)}.get(event.keysym)
+        if d is None or self._ov_sel not in self.overlay.objects:
+            return
+        o = self.overlay.objects[self._ov_sel]
+        fw, fh = self.hub.size(o.slot)
+        if not (fw and fh):
+            return
+        step = 10 if (event.state & 0x0001) else 1
+        self.overlay.move(self._ov_sel, d[0] * step, d[1] * step, fw, fh)
+        self._ov_save_soon()
+        return "break"
+
+    def _ov_deselect(self, _=None):
+        if self._roi_editor is None:
+            self._ov_sel = None
+    def _on_color_layer_compare(self, model_name):
+        """Dipanggil saat ColorLayerCompare mengkonfirmasi model."""
+        logger.info(f"[ColorCompare] Model terkonfirmasi: {model_name}")
+        self._logger.log("MODEL_COMPARE", str(model_name))
+        self.root_status.config(text=f"Model terdeteksi: {model_name}")
+        
+        # Load XML model tersebut
+        xml_path = self.color_compare.get_confirmed_xml_path()
+        if xml_path and xml_path.exists():
+            self._ui(lambda: self._apply_logic_file(xml_path))
+
+    @staticmethod
+    def _text_outline(img, txt, org, scale=0.6, fg=(255, 255, 255), thick=1,
+                      outline=(0, 0, 0)):
+        """Teks dengan garis tepi 1 px yang menempel huruf — bukan halo/bayangan.
+        Ring = dilate(mask) - mask, jadi hitam hanya di 1 px luar huruf, tanpa gradasi."""
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (tw, th), base = cv2.getTextSize(txt, font, scale, thick)
+        x, y = int(org[0]), int(org[1])
+        H, W = img.shape[:2]
+        pad = 3
+        x0, y0 = max(0, x - pad), max(0, y - th - pad)
+        x1, y1 = min(W, x + tw + pad + 1), min(H, y + base + pad + 1)
+        if x1 <= x0 or y1 <= y0:
+            return
+        roi = img[y0:y1, x0:x1]                  # view: tulis langsung ke img
+        pos = (x - x0, y - y0)
+        aa = np.zeros(roi.shape[:2], np.uint8)
+        cv2.putText(aa, txt, pos, font, scale, 255, thick, cv2.LINE_AA)
+        core = np.where(aa > 0, 255, 0).astype(np.uint8)
+        ring = cv2.subtract(cv2.dilate(core, np.ones((3, 3), np.uint8)), core)
+        roi[ring > 0] = outline                  # garis tepi tegas, di luar jejak AA
+        idx = aa > 0
+        if idx.any():                            # isi huruf: putih, tepi tetap halus
+            a = (aa[idx].astype(np.float32) / 255.0)[:, None]
+            col = np.array(fg, np.float32).reshape(1, 3)
+            roi[idx] = (roi[idx].astype(np.float32) * (1.0 - a) + col * a).astype(np.uint8)
+    def _color_overlay(self, img, slot):
+        d = self.color_det
+        rs = {rid: p for rid, (s, p) in d.rois.items() if int(s) == int(slot)}
+        sx, sy = self.roi_view._sx, self.roi_view._sy
+        if not sx or not sy:
+            return
+        fw, fh = max(1, int(round(img.shape[1] / sx))), max(1, int(round(img.shape[0] / sy)))
+        for n in self.overlay.names(slot):                    # garis tepi objek uji
+            o = self.overlay.objects[n]
+            if not o.visible:
+                continue
+            pts = [(int(x * sx), int(y * sy)) for x, y in o.points_for(fw, fh)]
+            sel = (n == self._ov_sel)
+            hot = sel or (n == self._ov_hover)
+            col = (0, 255, 255) if sel else ((255, 220, 120) if hot else (255, 255, 255))
+            cv2.polylines(img, [np.array(pts, np.int32).reshape(-1, 1, 2)], True,
+                          col, 2 if hot else 1, cv2.LINE_AA)
+            if sel:
+                for cx, cy in pts:
+                    cv2.circle(img, (cx, cy), 3, (0, 255, 255), -1, cv2.LINE_AA)
+            lbl = ("> " + n) if sel else n
+            ax, ay = min(pts, key=lambda p: (p[1], p[0]))
+            for c, t in (((0, 0, 0), 3), (col, 1)):
+                cv2.putText(img, lbl, (ax + 3, ay + 14), cv2.FONT_HERSHEY_SIMPLEX,
+                            0.45, c, t, cv2.LINE_AA)
+        if not rs:
+            return
+        col = (0, 255, 0) if d.current else (170, 170, 170)
+        for rid, poly in rs.items():
+            pts = np.array([(int(x * sx), int(y * sy)) for x, y in poly], np.int32).reshape(-1, 1, 2)
+            cv2.polylines(img, [pts], True, col, 2, cv2.LINE_AA)
+        txt = f"MODEL: {d.current or '-'}"
+        if d.profiles and d.decision is not None and d.decision.best is None:
+            txt += "   [N/A]"
+        if d.live:
+            txt += "   " + "  ".join(f"{m} {s.score * 100:.0f}%" for m, s in sorted(d.live.items()))
+            self._text_outline(img, txt, (8, 22), 0.6, (255, 255, 255), 1)
+
     def _build_panel_logic(self, parent):
         box = ttk.LabelFrame(parent, text="Logic ROI", padding=8)
         box.pack(fill="x", pady=(0, 6))
@@ -1595,7 +2054,7 @@ class CTMonitorApp:
                    command=self._enter_roi_editor).pack(fill="x", pady=(0, 6), ipady=3)
         row = ttk.Frame(box)
         row.pack(fill="x", pady=(0, 6))
-        ttk.Label(row, text="Siklus:").pack(side="left")
+        ttk.Label(row, text="Cycle:").pack(side="left")
         ttk.Label(row, textvariable=self.cycle_var,
                   font=("Consolas", 14, "bold")).pack(side="left", padx=(8, 0))
         ttk.Button(box, text="🔄  Muat ulang XML", command=self._reload_logic).pack(
@@ -1607,10 +2066,10 @@ class CTMonitorApp:
         ttk.Button(box, text="💾  Save Setup", command=self._save_setup).pack(fill="x")
     def _browse_logic(self):
         if self._roi_editor is not None:
-            messagebox.showinfo("Logic", "Tutup Logic Editor dulu sebelum mengganti file XML.")
+            messagebox.showinfo("Logic", "Close Logic Editor first before changing the XML file.")
             return
         path = filedialog.askopenfilename(
-            title="Pilih file XML ROI (logic config)",
+            title="Choose ROI XML file (logic config)",
             initialdir=str(self._logic_path.parent),
             filetypes=[("XML", "*.xml"), ("All", "*.*")],
         )
@@ -1624,8 +2083,10 @@ class CTMonitorApp:
             return
         errors, _warnings = validate_logic(cfg)
         if errors:
-            messagebox.showerror("Logic", f"{new_path.name} tidak valid:\n" + "\n".join(errors))
+            messagebox.showerror("Logic", f"{new_path.name} is invalid:\n" + "\n".join(errors))
             return
+
+        # Siklus yang sedang berjalan tidak valid lagi untuk config baru
 
         # Siklus yang sedang berjalan tidak valid lagi untuk config baru
         self.yolo.engine.abort_cycle()
@@ -1685,13 +2146,17 @@ class CTMonitorApp:
             get_live=self.yolo.engine.monitor_snapshot,
             on_select_source=self._on_editor_select_slot,
             on_sources_changed=self._sync_sources,
+            get_frame=lambda: self._color_frame(self._view_slot),
+            get_slot_frame=self._color_frame,        # kamera + objek uji (bagian dari piksel kamera)
+            overlay=self.overlay,
+            get_model_names=self._model_names,
             
         )
         panel.pack(fill="both", expand=True)
         panel.attach()
         self._roi_editor = panel
         self.root_status.config(
-            text="Edit ROI — tekan P untuk membekukan preview sebelum menggambar")
+            text="Edit ROI — press P to freeze preview before drawing")
     def _on_editor_select_slot(self, slot):
         self._view_slot = slot
         self._view_combo.set(f"S{slot}")
@@ -1713,7 +2178,7 @@ class CTMonitorApp:
         self._ctrl_canvas.pack(side="left", fill="both", expand=True)
         self._reload_logic()
         self.yolo.engine_enabled = True
-        self.root_status.config(text="Edit ROI ditutup — logika produksi aktif lagi")
+        self.root_status.config(text="Edit ROI closed — production logic active again")
     def _reset_count(self):
         self.yolo.reset_counts()
         if self._ct_recorder:
@@ -1724,9 +2189,9 @@ class CTMonitorApp:
     def _init_logic_engine(self):
         cfg = self._logic_config
         if cfg is None:
-            self._var_logic.set("TIDAK ADA / RUSAK")
+            self._var_logic.set("MISSING / CORRUPTED")
             self.root_status.config(
-                text=f"{self._logic_path.name} tidak ada/rusak — buat dulu dengan logic_editor")
+                text=f"{self._logic_path.name} missing/corrupted — create first with logic_editor")
             return
         errors, warnings = validate_logic(cfg)
         for w in warnings:
@@ -1734,8 +2199,8 @@ class CTMonitorApp:
         if errors:
             for e in errors:
                 logger.error(f"[Logic] {e}")
-            self._var_logic.set("TIDAK VALID — lihat log")
-            self.root_status.config(text=f"{self._logic_path.name} tidak valid - lihat log")
+            self._var_logic.set("INVALID — see log")
+            self.root_status.config(text=f"{self._logic_path.name} invalid - see log")
             return
         self.yolo.engine.set_config(cfg)
         self._adapted.clear()
@@ -1745,9 +2210,9 @@ class CTMonitorApp:
         self._roi_min_conf = lowest
         self._on_conf_change()
         n = len(cfg.sequence)
-        self._var_logic.set(f"{n} sequence ROI | dimuat {datetime.now():%H:%M:%S}")
+        self._var_logic.set(f"{n} sequence ROIs | loaded at {datetime.now():%H:%M:%S}")
         logger.info(f"[Logic] Engine aktif: {n} sequence ROI")
-        self.root_status.config(text=f"Logic dimuat: {n} sequence ROI")
+        self.root_status.config(text=f"Logic loaded: {n} sequence ROIs")
         if self._logic_path.parent == PRESET_DIR:
             self._var_preset.set(self._logic_path.stem)
     # ──────────────────────────────────────────────────────────────────────
@@ -1794,12 +2259,12 @@ class CTMonitorApp:
     def _on_cycle_rejected(self, elapsed: float, min_ct: float):
         """Dipanggil dari thread YOLO — semua yang menyentuh Tk lewat self._ui()."""
         logger.warning(f"[Filter] Siklus {elapsed:.2f}s < min {min_ct:.1f}s — dibuang")
-        self._logger.log("DISCARD", f"cycle terlalu cepat {elapsed:.2f}s < {min_ct:.1f}s")
+        self._logger.log("DISCARD", f"cycle too fast {elapsed:.2f}s < {min_ct:.1f}s")
         if self._ct_recorder:
             self._ct_recorder.discard()
         self._ui(
             lambda: self._enter_discard(
-                f"siklus {elapsed:.1f}s < minimum {min_ct:.1f}s", hold=2.0
+                f"cycle {elapsed:.1f}s < minimum {min_ct:.1f}s", hold=2.0
             )
         )
     def _on_cycle_start(self, ts=None):
@@ -1807,7 +2272,8 @@ class CTMonitorApp:
             slots, sizes = self.hub.slots(), self.hub.sizes()
             cell = self._cell or rec_cell(sizes, slots)
             self._ct_recorder.start_cycle(
-                ts or time.time(), layout=layout_meta(slots, cell, sizes=sizes))
+                ts or time.time(), layout=layout_meta(slots, cell, sizes=sizes),
+                tags=self._build_cycle_tags("cycle", ts or time.time()))
         logger.info("[Cycle] START")
 
     def _on_cycle_complete(self, cycle_num, start_ts, end_ts, cycle_time,
@@ -1838,6 +2304,45 @@ class CTMonitorApp:
             daemon=True,
         ).start()
 
+    def _model_name(self) -> str:
+        """Model/part yang SEDANG dipakai produksi: preset aktif -> nama XML -> deteksi warna."""
+        name = ""
+        try:
+            name = (self._var_active_cfg.get() or "").strip()
+        except Exception:
+            name = ""
+        if name in ("", "—", "-"):
+            name = ""
+        if not name:
+            try:
+                name = Path(self._logic_path).stem
+            except Exception:
+                name = ""
+        if not name:
+            name = self.color_det.current or ""
+        return name.removesuffix(".xml")
+
+    def _build_cycle_tags(self, kind="cycle", start_ts=None):
+        """Tag metadata untuk rekaman. Menggabungkan _model_payload() + info rekaman."""
+        tags = self._model_payload()
+        tags["ct_start"] = (
+            datetime.fromtimestamp(start_ts).strftime("%Y-%m-%d %H:%M:%S")
+            if start_ts else datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        )
+        tags["ct_kind"] = kind
+        return tags
+    def _model_payload(self) -> dict:
+        """Parameter model untuk server. Selalu ada selama config aktif sudah dimuat."""
+        try:
+            xml = Path(self._logic_path).name
+        except Exception:
+            xml = ""
+        return {
+            "model": self._model_name(),
+            "model_detected": self.color_det.current or "",
+            "model_source": getattr(self, "_model_select", "manual"),
+            "model_xml": xml,
+        }
     def _handle_cycle_complete(self, cycle_num, start_ts, end_ts, cycle_time,
                             anom_type, video_info, is_genesis=False, skipped=None):
         skipped = skipped or []
@@ -1899,6 +2404,7 @@ class CTMonitorApp:
                     video_info=video_info,
                     extra={
                         "is_anomaly": is_anom,
+                        **self._model_payload(),
                         "anomaly_label": label,
                         "skipped_expected": [
                             {"id": i, "description": d} for i, d in skipped
@@ -1960,14 +2466,14 @@ class CTMonitorApp:
 
         if want == "TRANSIT":
             self.root_status.config(
-                text=f"TRANSIT {idle:.0f}s — timeout dalam {discard_lim - idle:.0f}s"
+                text=f"TRANSIT {idle:.0f}s — timeout in {discard_lim - idle:.0f}s"
             )
     def _enter_discard(self, reason: str, hold: float = 0.0):
         """Set state DISCARD (dikirim ke server), lalu kembali IDLE setelah 3 detik."""
         self._hold_state_until = time.time() + hold if hold > 0 else 0.0
         self._set_cycle_state("DISCARD")
         self._var_elapsed.set("—")
-        self.root_status.config(text=f"Siklus dibuang — {reason}")
+        self.root_status.config(text=f"Cycle discarded — {reason}")
         self.root.after(
             3000,
             lambda: self._set_cycle_state("IDLE")
@@ -1980,7 +2486,7 @@ class CTMonitorApp:
             self.yolo._tracker.abort_cycle()
         if self._ct_recorder:
             self._ct_recorder.discard()
-        self._enter_discard(f"timeout {idle:.0f}s, operator meninggalkan station")
+        self._enter_discard(f"timeout {idle:.0f}s, operator left station")
     def _on_cycle_aborted(self, reason: str):
         logger.warning(f"[Discard] ABORT: {reason} — video dibuang")
         self._logger.log("DISCARD", reason)
@@ -2034,6 +2540,11 @@ class CTMonitorApp:
         self.preview.bind("<MouseWheel>", self._on_tile_wheel)
         self.preview.bind("<Button-4>", self._on_tile_wheel)   # Linux
         self.preview.bind("<Button-5>", self._on_tile_wheel)
+        self.preview.bind("<ButtonPress-1>", self._ov_press, add="+")
+        self.preview.bind("<B1-Motion>", self._ov_motion, add="+")
+        self.preview.bind("<ButtonRelease-1>", self._ov_release, add="+")
+        self.preview.bind("<Motion>", self._ov_on_hover, add="+")
+        self.preview.bind("<Leave>", self._ov_on_leave, add="+")
         self.roi_view = ROIViewer(lambda: self.yolo.engine, lambda: self._view_slot)
 
         # Control panel (scrollable)
@@ -2082,6 +2593,7 @@ class CTMonitorApp:
         self._build_panel_produksi(control)
         self._build_panel_cycle_time(control)
         self._build_panel_sysmon(control)
+        self._build_panel_confidence(control)
         # Panel khusus setting mode
         self._setting_frame = ttk.Frame(control)
         self._setting_frame.pack(fill="x")
@@ -2089,6 +2601,7 @@ class CTMonitorApp:
         self._build_panel_camera(sf)
         self._build_panel_yolo(sf)
         self._build_panel_logic(sf)
+        self._build_panel_model_select(sf)
         self._build_panel_capture(sf)
         self._build_panel_server(sf)
         self._build_panel_storage(sf)
@@ -2102,6 +2615,42 @@ class CTMonitorApp:
         self._bind_mouse_scroll()
 
     # ── Panel: STASIUN ────────────────────────────────────────────────────
+    def _build_panel_model_select(self, parent):
+        box = ttk.LabelFrame(parent, text="MODEL SELECTION", padding=8)
+        box.pack(fill="x", pady=(0, 6))
+        self._model_select_var = tk.StringVar(value=self._model_select)
+        ttk.Radiobutton(box, text="Manual — choose preset yourself", variable=self._model_select_var,
+                        value="manual", command=self._on_model_select).pack(anchor="w")
+        ttk.Radiobutton(box, text="Auto — read color at setpoint", variable=self._model_select_var,
+                        value="auto", command=self._on_model_select).pack(anchor="w")
+        ttk.Label(box, text="Production hanya menjalankan pilihan ini. Otomatis: model dimuat saat terdeteksi "
+                            "(IDLE, setelah dwell); bila tidak ada yang cocok atau XML hilang, tidak ada yang dimuat.",
+                  foreground="#777777", wraplength=270).pack(anchor="w", pady=(4, 0))
+
+    def _on_model_select(self):
+        v = self._model_select_var.get()
+        if v not in ("manual", "auto"):
+            return
+        self._model_select = v
+        if hasattr(self, "_color_na"):
+            self._color_na = None
+        try:
+            old = json.loads(SETUP_PATH.read_text(encoding="utf-8"))
+            if not isinstance(old, dict):
+                old = {}
+        except Exception:
+            old = {}
+        old["model_select"] = v
+        try:
+            SETUP_PATH.parent.mkdir(parents=True, exist_ok=True)
+            tmp = SETUP_PATH.with_suffix(".tmp")
+            tmp.write_text(json.dumps(old, indent=2), encoding="utf-8")
+            os.replace(tmp, SETUP_PATH)
+        except Exception as e:  # noqa: BLE001
+            logger.error(f"[ModelSelect] Gagal simpan: {e}")
+        self.root_status.config(text="Model selection: " + ("Auto" if v == "auto" else "Manual"))
+        logger.info(f"[ModelSelect] {v}")
+
     def _build_panel_mode(self, parent):
         box = ttk.LabelFrame(parent, text="MODE", padding=8)
         box.pack(fill="x", pady=(0, 6))
@@ -2110,7 +2659,7 @@ class CTMonitorApp:
         ttk.Label(row, text="Current mode", width=12, anchor="w").pack(side="left")
         self._mode_label = ttk.Label(row, text="—", font=("Consolas", 11, "bold"))
         self._mode_label.pack(side="left")
-        self._mode_btn = ttk.Button(box, text="🔒  Ganti mode (login)",
+        self._mode_btn = ttk.Button(box, text="🔒  Change mode (login)",
                                     command=self._on_mode_button)
         crow = ttk.Frame(box)
         crow.pack(fill="x", pady=(2, 0))
@@ -2184,12 +2733,12 @@ class CTMonitorApp:
             return False
         errors, _ = validate_logic(cfg)
         if errors:
-            messagebox.showerror("Preset", f"{p.name} tidak valid:\n" + "\n".join(errors))
+            messagebox.showerror("Preset", f"{p.name} is invalid:\n" + "\n".join(errors))
             return False
         missing = [s.model for s in cfg.sources.values()
-                if (s.model or "").strip() and not Path(s.model).exists()]
+                   if (s.model or "").strip() and not Path(s.model).exists()]
         if missing:
-            messagebox.showerror("Preset", "File model tidak ditemukan:\n" + "\n".join(missing))
+            messagebox.showerror("Preset", "Model file not found:\n" + "\n".join(missing))
             return False
 
         # siklus berjalan tidak valid untuk config baru
@@ -2218,7 +2767,7 @@ class CTMonitorApp:
         if not name:
             return
         if self._roi_editor is not None:
-            messagebox.showinfo("Preset", "Tutup Logic Editor dulu sebelum ganti preset.")
+            messagebox.showinfo("Preset", "Close Logic Editor first before changing preset.")
             return
         p = PRESET_DIR / f"{name}.xml"
         if not p.exists():
@@ -2227,25 +2776,25 @@ class CTMonitorApp:
             return
         if self.yolo.engine.is_cycle_active():
             if not messagebox.askyesno(
-                    "Preset", "Siklus sedang berjalan dan akan dibuang. Lanjut ganti preset?"):
+                    "Preset", "Cycle is running and will be discarded. Continue changing preset?"):
                 cur = self._var_active_cfg.get()
                 self._var_preset.set(cur.removesuffix(".xml") if cur != "—" else "")
                 return
         if self._apply_logic_file(p):
-            self.root_status.config(text=f"Preset dimuat: {name}")
+            self.root_status.config(text=f"Preset loaded: {name}")
         else:
             self._var_preset.set("")
 
     def _save_preset(self):
         """Salin XML aktif ke setup-model/<nama>.xml (hanya ada di panel Dev)."""
         if self._roi_editor is not None:
-            messagebox.showinfo("Preset", "Simpan dulu perubahan di Logic Editor, lalu tutup editor.")
+            messagebox.showinfo("Preset", "Save changes in Logic Editor first, then close the editor.")
             return
         if not self._logic_path.exists():
-            messagebox.showerror("Preset", "File XML aktif tidak ditemukan.")
+            messagebox.showerror("Preset", "Active XML file not found.")
             return
         name = simpledialog.askstring(
-            "Simpan Preset", "Nama preset:", initialvalue=self._logic_path.stem,
+            "Save Preset", "Preset name:", initialvalue=self._logic_path.stem,
             parent=self.root)
         if not name:
             return
@@ -2255,7 +2804,7 @@ class CTMonitorApp:
         PRESET_DIR.mkdir(parents=True, exist_ok=True)
         dst = PRESET_DIR / f"{name}.xml"
         if dst.exists() and dst.resolve() != self._logic_path.resolve():
-            if not messagebox.askyesno("Preset", f"'{name}' sudah ada. Timpa?"):
+            if not messagebox.askyesno("Preset", f"'{name}' already exists. Overwrite?"):
                 return
         try:
             if not (dst.exists() and dst.resolve() == self._logic_path.resolve()):
@@ -2265,13 +2814,13 @@ class CTMonitorApp:
             return
         self._refresh_presets()
         self._var_preset.set(name)
-        self.root_status.config(text=f"Preset disimpan: {dst}")
+        self.root_status.config(text=f"Preset saved: {dst}")
         logger.info(f"[Preset] Disimpan: {dst}")
     def _on_start_production(self):
         """START: muat XML dari config tersimpan (bukan hardcode), jalankan source + model."""
         def fail(msg):
             logger.error(f"[Production] START gagal: {msg}")
-            self.root_status.config(text=f"START gagal: {msg.splitlines()[0]}")
+            self.root_status.config(text=f"START failed: {msg.splitlines()[0]}")
             messagebox.showerror("START", msg)
 
         try:
@@ -2280,7 +2829,7 @@ class CTMonitorApp:
         except Exception:
             lp = None
         if not lp:
-            fail("Config belum ada.\nMasuk Dev Mode, pilih file XML, lalu klik Save Setup.")
+            fail("No config yet.\nEnter Dev Mode, choose XML file, then click Save Setup.")
             return
         p = Path(lp)
         if not p.exists():
@@ -2293,12 +2842,12 @@ class CTMonitorApp:
             return
         errors, _warnings = validate_logic(cfg)
         if errors:
-            fail(f"{p.name} tidak valid:\n" + "\n".join(errors))
+            fail(f"{p.name} is invalid:\n" + "\n".join(errors))
             return
         missing = [s.model for s in cfg.sources.values()
                    if (s.model or "").strip() and not Path(s.model).exists()]
         if missing:
-            fail("File model tidak ditemukan:\n" + "\n".join(missing))
+            fail("Model file not found:\n" + "\n".join(missing))
             return
 
         # Terapkan config
@@ -2313,9 +2862,9 @@ class CTMonitorApp:
         self._var_active_cfg.set(p.name)
         self._var_preset.set(p.stem if p.parent == PRESET_DIR else "")
         logger.info(f"[Production] START | config={p} | {len(cfg.sources)} source")
-        self.root_status.config(text=f"Production berjalan | config: {p.name}")
+        self.root_status.config(text=f"Production running | config: {p.name}")
     def _build_panel_stasiun(self, parent):
-        box = ttk.LabelFrame(parent, text="STASIUN", padding=8)
+        box = ttk.LabelFrame(parent, text="STATION", padding=8)
         box.pack(fill="x", pady=(0, 6))
 
         def _row(lbl, var):
@@ -2328,7 +2877,7 @@ class CTMonitorApp:
 
         # Semua nilai di bawah ini datang dari response server
         _row("Station ID", self._var_station)
-        _row("Nama",       self._var_name)
+        _row("Name",       self._var_name)
         _row("Line",       self._var_line)
         if not self._compact:
             _row("Hostname", self._var_host)
@@ -2348,7 +2897,7 @@ class CTMonitorApp:
     # ── Panel: PRODUKSI ───────────────────────────────────────────────────
 
     def _build_panel_produksi(self, parent):
-        box = ttk.LabelFrame(parent, text="PRODUKSI", padding=8)
+        box = ttk.LabelFrame(parent, text="PRODUCTION", padding=8)
         box.pack(fill="x", pady=(0, 6))
 
         def _row(lbl, var, bold=False):
@@ -2371,9 +2920,10 @@ class CTMonitorApp:
         _row("Discard (s)", self._var_disc_lim)
         _row("Min CT (s)", self._var_min_lim)
         _row("Short (s)", self._var_short_lim) 
+        _row("Model", self._var_color_model, bold=True)
         _row("Cycle Count", self._var_cycle, bold=True)
         _row("Takt Time", self._var_takt)
-        _row("Jam", self._var_clock, bold=True)
+        _row("Time", self._var_clock, bold=True)
         _row("Shift", self._var_shift)
         count_row = ttk.Frame(box)
         count_row.pack(fill="x", pady=(6, 2))
@@ -2427,7 +2977,7 @@ class CTMonitorApp:
         _row("Average", self._var_avg_ct)
 
     def _build_panel_sysmon(self, parent):
-        box = ttk.LabelFrame(parent, text="Sistem", padding=8)
+        box = ttk.LabelFrame(parent, text="System", padding=8)
         box.pack(fill="x", pady=(0, 6))
         for lbl, var in (("CPU", self._var_cpu), ("CPU app", self._var_proc_cpu),
                          ("RAM", self._var_ram), ("RAM app", self._var_proc_ram),
@@ -2448,21 +2998,25 @@ class CTMonitorApp:
                 self._var_proc_ram.set(f"{s['proc_ram_mb']:.0f} MB")
             else:
                 for v in (self._var_cpu, self._var_proc_cpu, self._var_ram, self._var_proc_ram):
-                    v.set("psutil belum terpasang")
+                    v.set("psutil not installed")
             g = s.get("gpu")
             if g:
                 self._var_gpu.set(
                     f"{g['util']}%  {g['mem_used_mb']:.0f}/{g['mem_total_mb']:.0f} MB  {g['temp']}°C")
             else:
-                self._var_gpu.set("tidak ada")
+                self._var_gpu.set("none")
         except Exception as e:
             logger.error(f"[SysMon] tick error: {e}", exc_info=True)
         self.root.after(1000, self._sysmon_tick)
     def _build_panel_tampilan(self, parent):
-        box = ttk.LabelFrame(parent, text="Source & Tampilan", padding=8)
+        box = ttk.LabelFrame(parent, text="Source & Display", padding=8)
         box.pack(fill="x", pady=(0, 6))
 
         self._view_mode_var = tk.StringVar(value="single")
+        self._ov_move_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(box, text="Move test objects in preview",
+                        variable=self._ov_move_var).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(4, 0))
         mrow = ttk.Frame(box)
         mrow.grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
         ttk.Label(mrow, text="Preview:").pack(side="left")
@@ -2476,7 +3030,7 @@ class CTMonitorApp:
         self._view_combo.grid(row=1, column=1, sticky="w", padx=4)
         self._view_combo.bind("<<ComboboxSelected>>", self._on_view_pick)
 
-        ttk.Label(box, text="Jumlah tile").grid(row=2, column=0, sticky="w", pady=2)
+        ttk.Label(box, text="Tile count").grid(row=2, column=0, sticky="w", pady=2)
         self._tile_combo = ttk.Combobox(box, state="disabled", width=8, values=[])
         self._tile_combo.grid(row=2, column=1, sticky="w", padx=4)
         self._tile_combo.bind("<<ComboboxSelected>>", self._on_view_mode)
@@ -2486,7 +3040,7 @@ class CTMonitorApp:
                   font=("Consolas", 10, "bold")).grid(row=3, column=1, sticky="w", padx=4)
     # ── Panel: Camera ─────────────────────────────────────────────────────
     def _build_panel_camera(self, parent):
-        box = ttk.LabelFrame(parent, text="Kamera (dev)", padding=8)
+        box = ttk.LabelFrame(parent, text="Camera (dev)", padding=8)
         box.pack(fill="x", pady=(0, 6))
         ttk.Label(box, text="Device diatur di Logic Editor (＋ Add Source). "
                             "Stream server & rekaman siklus selalu tile semua source.",
@@ -2499,9 +3053,9 @@ class CTMonitorApp:
         ttk.Label(box, text="Format").grid(row=4, column=0, sticky="w", pady=2)
         ttk.Combobox(box, textvariable=self.format_var, values=["mp4 (H.264)", "mp4 (H.265)"],
                      state="readonly", width=12).grid(row=4, column=1, sticky="ew", padx=4)
-        ttk.Checkbutton(box, text="Mirror (semua source)", variable=self.mirror_var).grid(
+        ttk.Checkbutton(box, text="Mirror (all sources)", variable=self.mirror_var).grid(
             row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
-        self.open_btn = ttk.Button(box, text="Buka Source", command=self.toggle_camera)
+        self.open_btn = ttk.Button(box, text="Open Source", command=self.toggle_camera)
         self.open_btn.grid(row=6, column=0, columnspan=2, sticky="ew", pady=(6, 0))
 
     def _on_view_mode(self, _=None):
@@ -2551,7 +3105,7 @@ class CTMonitorApp:
 
         self.yolo_btn = ttk.Button(
             yolo_box,
-            text="▶  Aktifkan Semua",
+            text="▶  Enable All",
             command=self._toggle_yolo,
             state="disabled",
         )
@@ -2573,7 +3127,7 @@ class CTMonitorApp:
         cap_box.pack(fill="x", pady=(0, 6))
 
         self.photo_btn = ttk.Button(
-            cap_box, text="📷  FOTO  [F]", command=self.take_photo, state="disabled"
+            cap_box, text="📷  PHOTO  [F]", command=self.take_photo, state="disabled"
         )
         self.photo_btn.pack(fill="x", ipady=5, pady=2)
         self.pause_btn = ttk.Button(
@@ -2585,13 +3139,13 @@ class CTMonitorApp:
         self.pause_btn.pack(fill="x", ipady=5, pady=2)
         self.record_btn = ttk.Button(
             cap_box,
-            text="🎥  MULAI REKAM  [R]",
+            text="🎥  START RECORD  [R]",
             command=self.toggle_recording,
             state="disabled",
         )
         self.record_btn.pack(fill="x", ipady=5, pady=2)
 
-        ttk.Label(cap_box, text="Durasi").pack(anchor="w", pady=(6, 0))
+        ttk.Label(cap_box, text="Duration").pack(anchor="w", pady=(6, 0))
         ttk.Label(
             cap_box, textvariable=self.timer_var, font=("Consolas", 16, "bold")
         ).pack(anchor="center")
@@ -2612,7 +3166,7 @@ class CTMonitorApp:
         ttk.Label(ip_row, text=" :").pack(side="left")
         ttk.Entry(ip_row, textvariable=self._var_master_port, width=6,
                   justify="center").pack(side="left")
-        ttk.Button(box, text="💾  Simpan & Hubungkan",
+        ttk.Button(box, text="💾  Save & Connect",
                    command=self._apply_master_target).pack(fill="x", pady=(0, 6), ipady=2)
         def _row(lbl, var):
             r = ttk.Frame(box)
@@ -2624,7 +3178,7 @@ class CTMonitorApp:
 
         tr_row = ttk.Frame(box)
         tr_row.pack(fill="x", pady=(0, 2))
-        ttk.Label(tr_row, text="Kirim status", width=12, anchor="w").pack(side="left")
+        ttk.Label(tr_row, text="Send status", width=12, anchor="w").pack(side="left")
         self._transport_combo = ttk.Combobox(tr_row, state="readonly", width=5,
                                              values=["TCP", "UDP"])
         self._transport_combo.set(fd_slave_api.get_transport().upper())
@@ -2652,13 +3206,13 @@ class CTMonitorApp:
     # ── Panel: Storage ────────────────────────────────────────────────────
 
     def _build_panel_storage(self, parent):
-        box = ttk.LabelFrame(parent, text="Penyimpanan", padding=8)
+        box = ttk.LabelFrame(parent, text="Storage", padding=8)
         box.pack(fill="x", pady=(0, 6))
         ttk.Label(box, textvariable=self.folder_var, wraplength=260).pack(
             anchor="w", pady=(0, 4)
         )
-        ttk.Button(box, text="Pilih Folder", command=self.select_folder).pack(fill="x")
-        ttk.Button(box, text="Sync Video ke Server",
+        ttk.Button(box, text="Choose Folder", command=self.select_folder).pack(fill="x")
+        ttk.Button(box, text="Sync Video to Server",
                    command=self._sync_videos_now).pack(fill="x", pady=(4, 0))
 
     # ── Panel: Status ─────────────────────────────────────────────────────
@@ -2686,14 +3240,17 @@ class CTMonitorApp:
     def _set_mode(self, mode: str, persist: bool = False):
         self._mode = mode
         if mode == "production":
+            if self._debug_var.get():                 # production: debug default mati
+                self._debug_var.set(False)
+                self._toggle_debug()
             self._setting_frame.pack_forget()
             self._mode_label.config(text="PRODUCTION", foreground="#2e7d32")
-            self._mode_btn.config(text="🔒  Ganti ke Dev Mode (login)")      # di cabang production
+            self._mode_btn.config(text="🔒  Switch to Dev Mode (login)")      # di cabang production
             self.root_status.config(text="Production Mode")
         else:
             self._setting_frame.pack(fill="x")
             self._mode_label.config(text="DEV", foreground="#ef6c00")
-            self._mode_btn.config(text="▶  Ganti ke Production Mode")        # di cabang dev
+            self._mode_btn.config(text="▶  Switch to Production Mode")        # di cabang dev
             self.root_status.config(text="Dev Mode")
         self._ctrl_canvas.yview_moveto(0)
         if persist:
@@ -2702,7 +3259,7 @@ class CTMonitorApp:
     def _on_mode_button(self):
         if self._mode == "dev":
             if self._roi_editor is not None:
-                messagebox.showinfo("Mode", "Tutup Logic Editor dulu sebelum pindah ke Production.")
+                messagebox.showinfo("Mode", "Close Logic Editor first before switching to Production.")
                 return
             self._set_mode("production", persist=True)      # dev -> production: tanpa login
             self._on_start_production()                     # auto load seperti START
@@ -2710,7 +3267,7 @@ class CTMonitorApp:
         if self._require_login(startup=False):              # production -> dev: wajib login
             self._set_mode("dev", persist=True)
         else:
-            self.root_status.config(text="Login dibatalkan — tetap di Production Mode")
+            self.root_status.config(text="Login cancelled — staying in Production Mode")
 
     def _set_operator(self, value: str):
         value = value.strip()
@@ -2729,8 +3286,8 @@ class CTMonitorApp:
             self._logger.set_enabled(False)
             set_debug_logging(False)
         self.root_status.config(
-            text="Debug Mode ON — log di terminal dan file" if on
-            else "Debug Mode OFF — semua log dimatikan")
+            text="Debug Mode ON — log to terminal and file" if on
+            else "Debug Mode OFF — all logs disabled")
     def toggle_pause(self):
         """TEST MODE: bekukan preview, tapi timer cycle/discard tetap jalan."""
         self._paused = not self._paused
@@ -2809,11 +3366,11 @@ class CTMonitorApp:
         self._var_avg_ct.set(f"{sum(self._ct_history) / len(self._ct_history):.1f}s")
         tag = {"OK": "OK", "LONG": "ANOMALY", "SHORT": "SHORT ANOMALY"}[anom_type]
         if skipped and anom_type == "OK":
-            tag = "ANOMALY (expected terlewat)"
+            tag = "ANOMALY (expected skipped)"
         if is_genesis:
             tag += " | GENESIS"
         self.root_status.config(
-            text=f"Cycle {cycle_count} selesai | CT={cycle_time:.2f}s | {tag}"
+            text=f"Cycle {cycle_count} complete | CT={cycle_time:.2f}s | {tag}"
         )
         if anom_type != "OK" or skipped:
             self._shift_anom += 1
@@ -2834,6 +3391,10 @@ class CTMonitorApp:
         self.root.bind("<p>", key(self.toggle_pause, lambda: self.running))
         self.root.bind("<f>", key(self.take_photo, lambda: self.hub.frame(self._view_slot) is not None))
         self.root.bind("<r>", key(self.toggle_recording, lambda: self.running))
+        for _seq in ("<Left>", "<Right>", "<Up>", "<Down>",
+                     "<Shift-Left>", "<Shift-Right>", "<Shift-Up>", "<Shift-Down>"):
+            self.root.bind(_seq, self._ov_nudge)
+        self.root.bind("<Escape>", self._ov_deselect)
         self.root.bind("<F11>", lambda e: self.root.attributes(
             "-fullscreen", not self.root.attributes("-fullscreen")))
         
@@ -2857,12 +3418,13 @@ class CTMonitorApp:
             w.destroy()
         rows = self.yolo.summary()
         if not rows:
-            ttk.Label(self._model_rows, text="Belum ada source",
+            ttk.Label(self._model_rows, text="No source yet",
                       foreground="#777777").pack(anchor="w")
         for s, name, st in rows:
             r = ttk.Frame(self._model_rows)
             r.pack(fill="x", pady=1)
-            ttk.Label(r, text=f"S{s}: {name or 'tanpa model'} {icon[st]}",
+            shown = name or "no model"
+            ttk.Label(r, text=f"S{s}: {shown} {icon[st]}",
                       font=("Consolas", 9)).pack(side="left")
             on = self.yolo.slot_enabled(s)
             ttk.Button(r, text="⏹ OFF" if on else "▶ ON", width=7,
@@ -2887,6 +3449,7 @@ class CTMonitorApp:
             self._logger.log("REPORT", f"CSV: {self._reporter.path()}")
 
     def _badge(self, img, slot):
+        self._color_overlay(img, slot)
         st = self.yolo.slot_state(slot)
         if st == "ready":
             return
@@ -2905,18 +3468,18 @@ class CTMonitorApp:
         """Tombol global: aktifkan / nonaktifkan semua source."""
         self.yolo.enabled = not self.yolo.enabled
         if not self.yolo.enabled:
-            self.det_count_var.set("Deteksi: 0")
+            self.det_count_var.set("Detections: 0")
         self._update_model_info()
 
     def _toggle_slot(self, slot):
         self.yolo.set_slot_enabled(slot, not self.yolo.slot_enabled(slot))
         if not self.yolo.enabled:
-            self.det_count_var.set("Deteksi: 0")
+            self.det_count_var.set("Detections: 0")
         self._update_model_info()
 
     def _refresh_yolo_btn(self):
         self.yolo_btn.config(
-            text="⏹  Nonaktifkan Semua" if self.yolo.enabled else "▶  Aktifkan Semua")
+            text="⏹  Disable All" if self.yolo.enabled else "▶  Enable All")
 
     def _build_class_checklist(self, names: dict):
         # Pakai state centang saat ini kalau model di-load ulang; kalau belum ada, pakai yang tersimpan
@@ -2994,12 +3557,12 @@ class CTMonitorApp:
         self._comp_thread.start()
         n = len(self.hub.slots())
         self.status_var.set(f"ON - {n} source")
-        self.open_btn.config(text="Tutup")
+        self.open_btn.config(text="Close")
         self.photo_btn.config(state="normal")
         self.record_btn.config(state="disabled")
         self.pause_btn.config(state="normal", text="⏸  PAUSE (TEST)  [P]")
         self.root_status.config(
-            text="Membuka source..." if n else "Belum ada source — tambahkan lewat Logic Editor")
+            text="Opening source..." if n else "No source yet — add via Logic Editor")
         self._schedule_ui_update()
 
     def stop_camera(self, crashed: bool = False):
@@ -3018,10 +3581,10 @@ class CTMonitorApp:
             tracker.abort_cycle()
             if self._ct_recorder:
                 self._ct_recorder.discard()
-            self._logger.log("DISCARD", "source ditutup — siklus dibatalkan")
+            self._logger.log("DISCARD", "source closed — cycle cancelled")
         self.preview.config(image="", text="Camera Preview")
-        self.status_var.set("Source belum dibuka")
-        self.open_btn.config(text="Buka Source")
+        self.status_var.set("Source not opened")
+        self.open_btn.config(text="Open Source")
         self.photo_btn.config(state="disabled")
         self.record_btn.config(state="disabled")
         self.pause_btn.config(state="disabled", text="⏸  PAUSE (TEST)  [P]")
@@ -3029,7 +3592,7 @@ class CTMonitorApp:
         self._hold_state_until = 0.0
         self._var_elapsed.set("—")
         self._set_cycle_state("IDLE")
-        self.root_status.config(text="Source ditutup")
+        self.root_status.config(text="Source closed")
 
     def _sync_sources(self, sources=None, retry: bool = False):
         if sources is None:
@@ -3095,7 +3658,7 @@ class CTMonitorApp:
         elif not lost and self._var_state.get() == "CAMERA_OFFLINE":
             self.yolo.engine_enabled = True
             self._set_cycle_state("IDLE")
-            self.root_status.config(text="Semua source pulih")
+            self.root_status.config(text="All sources recovered")
 
     def _view_slots(self) -> list:
         slots = self.hub.slots()
@@ -3141,7 +3704,9 @@ class CTMonitorApp:
         self._tile_scroll = max(0, min(self._tile_scroll, max(0, total - ph)))
         self._tile_sb_update(total, ph)
         off = self._tile_scroll
-        return np.ascontiguousarray(canvas[off:off + ph])
+        img = np.ascontiguousarray(canvas[off:off + ph])
+        self._tile_geom = (list(slots), cols, cell[0], cell[1], off, img.shape[1], img.shape[0])
+        return img
 
     def _tile_sb_update(self, total, view):
         if total <= view:
@@ -3228,18 +3793,19 @@ class CTMonitorApp:
         try:
             slot = self._view_slot
             if self.yolo.slot_enabled(slot):
-                self.det_count_var.set(f"Deteksi: {len(self.yolo.get_result(slot)[2])}")
+                self.det_count_var.set(f"Detections: {len(self.yolo.get_result(slot)[2])}")
             else:
-                self.det_count_var.set("Deteksi: 0")
+                self.det_count_var.set("Detections: 0")
             self._adapt_sources()
             self._check_sources()
+            self._color_tick()
 
             resized = None
             if self._view_mode == "tile" and self._roi_editor is None:
                 resized = self._tile_preview()
             else:
                 self._tile_sb_update(0, 1)
-                display = self._ann_frame(slot)
+                display = self._with_overlay(self._ann_frame(slot), slot)
                 if display is not None:
                     self._frame_h, self._frame_w = display.shape[:2]
                     prev_w = self._preview_container.winfo_width()
@@ -3247,6 +3813,7 @@ class CTMonitorApp:
                     rgb = cv2.cvtColor(display, cv2.COLOR_BGR2RGB)
                     resized = self._resize_for_preview(rgb, prev_w or 800, prev_h or 580)
                     rh, rw = resized.shape[:2]
+                    self._view_geom = (rw, rh, self._frame_w, self._frame_h)
                     if self._roi_editor is not None:
                         ox = max(0, (self.preview.winfo_width() - rw) // 2)
                         oy = max(0, (self.preview.winfo_height() - rh) // 2)
@@ -3278,11 +3845,11 @@ class CTMonitorApp:
                     if saving and sio_ok:
                         color, text = "#1e88e5", "SAVING MODE"
                     elif server_now:
-                        color, text = "#4caf50", "Terhubung ✓"
+                        color, text = "#4caf50", "Connected ✓"
                     elif sio_ok:
-                        color, text = "#ff9800", "HB PUTUS (reconnect...)"
+                        color, text = "#ff9800", "HB DISCONNECTED (reconnecting...)"
                     else:
-                        color, text = "#e53935", "TERPUTUS ✗"
+                        color, text = "#e53935", "DISCONNECTED ✗"
                     self._server_indicator.config(fg=color)
                     self._var_server.set(f"{text} [{fd_slave_api.get_transport().upper()}]")
                     self._var_takt.set(f"{self._takt.value:.1f}s")
@@ -3329,8 +3896,8 @@ class CTMonitorApp:
             if drawn is not None:
                 cv2.imwrite(os.path.join(self.output_dir, f"photo_{ts}_ann.jpg"), drawn)
         self._photo_count += 1
-        self.photo_count_var.set(f"Foto: {self._photo_count}")
-        self.root_status.config(text=f"Foto tersimpan: photo_{ts}_raw.jpg")
+        self.photo_count_var.set(f"Photos: {self._photo_count}")
+        self.root_status.config(text=f"Photo saved: photo_{ts}_raw.jpg")
 
     # ──────────────────────────────────────────────────────────────────────
     #  Recording (ffmpeg manual — untuk rekam keseluruhan sesi)
@@ -3342,7 +3909,7 @@ class CTMonitorApp:
         else:
             self.start_recording()
 
-    def _make_pipe(self, filename, width, height, codec, crf):
+    def _make_pipe(self, filename, width, height, codec, crf, tags=None):
         cmd = [
             "ffmpeg",
             "-y",
@@ -3367,7 +3934,8 @@ class CTMonitorApp:
             "-pix_fmt",
             "yuv420p",
             "-movflags",
-            "+faststart",
+            "+faststart+use_metadata_tags",
+            *(_vm.ffmpeg_args({k: v for k, v in (tags or {}).items() if k != "comment"})),
             filename,
         ]
         return subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
@@ -3375,19 +3943,19 @@ class CTMonitorApp:
     def start_recording(self):
         with self._frame_lock:
             if self._latest_frame is None:
-                messagebox.showwarning("Rekam", "Kamera belum siap.")
+                messagebox.showwarning("Record", "Camera not ready.")
                 return
         if not shutil.which("ffmpeg"):
-            messagebox.showerror("Error", "FFmpeg tidak ditemukan.")
+            messagebox.showerror("Error", "FFmpeg not found.")
             return
         slots = self._view_slots()
         if not slots:
-            messagebox.showwarning("Rekam", "Belum ada source.")
+            messagebox.showwarning("Record", "No source yet.")
             return
         if len(slots) == 1:
             w, h = self.hub.size(slots[0])
             if not (w and h):
-                messagebox.showwarning("Rekam", f"S{slots[0]} belum menghasilkan frame.")
+                messagebox.showwarning("Record", f"S{slots[0]} has not produced a frame yet.")
                 return
             cell = (w - w % 2, h - h % 2)           # yuv420p butuh ukuran genap
         else:
@@ -3397,7 +3965,9 @@ class CTMonitorApp:
         ts = datetime.now().strftime("%Y%m%d_%H%M%S")
         self._video_raw = os.path.join(self.output_dir, f"video_{ts}_raw.mp4")
         self._video_ann = os.path.join(self.output_dir, f"video_{ts}_ann.mp4")
-        self._ffmpeg_raw = self._make_pipe(self._video_raw, width, height, codec, "28")
+        tags = self._build_cycle_tags("manual")
+        self._ffmpeg_raw = self._make_pipe(self._video_raw, width, height, codec, "28", tags)
+        self._ffmpeg_ann = self._make_pipe(self._video_ann, width, height, codec, "28", tags)
         self._ffmpeg_ann = self._make_pipe(self._video_ann, width, height, codec, "28")
         self._write_queue = queue.Queue(maxsize=120)     # harus sebelum recording = True
         self._rec_cell = cell
@@ -3406,9 +3976,9 @@ class CTMonitorApp:
         self.record_start_time = time.time()
         self._writer_thread = threading.Thread(target=self._writer_worker, daemon=True)
         self._writer_thread.start()
-        self.record_btn.config(text="⏹  STOP REKAM  [R]")
+        self.record_btn.config(text="⏹  STOP RECORD  [R]")
         self.record_status_var.set("● RECORDING")
-        self.root_status.config(text=f"Merekam → {os.path.basename(self._video_raw)}")
+        self.root_status.config(text=f"Recording → {os.path.basename(self._video_raw)}")
 
     def _writer_worker(self):
         total = 0
@@ -3462,7 +4032,7 @@ class CTMonitorApp:
         self._ffmpeg_raw = self._ffmpeg_ann = None
         self.record_start_time = None
         self.timer_var.set("00:00:00")
-        self.record_btn.config(text="🎥  MULAI REKAM  [R]")
+        self.record_btn.config(text="🎥  START RECORD  [R]")
         self.record_status_var.set("READY")
         self.root_status.config(
             text=f"Tersimpan: {os.path.basename(self._video_raw or '')} + _ann.mp4"
@@ -3490,7 +4060,7 @@ class CTMonitorApp:
         if self._roi_editor is not None and not self._roi_editor.confirm_close():
             return
         if self.recording:
-            if not messagebox.askyesno("Rekam Aktif", "Sedang merekam. Tutup?"):
+            if not messagebox.askyesno("Rekam Aktif", "Currently recording. Close?"):
                 return
         self.yolo.stop()
         self.sysmon.stop()
@@ -3575,3 +4145,15 @@ if __name__ == "__main__":
 
     app = CTMonitorApp(root, args)
     root.mainloop()
+# OVERLAY_PATCH_APPLIED
+# REALISTIC_PATCH_APPLIED
+# SETPOINT_PATCH_APPLIED
+# MODEL_SELECT_PATCH_APPLIED
+# CONFIDENCE_PATCH_APPLIED
+# AUTOLOAD_FIX_PATCH_APPLIED
+# OVERLAY_DRAG_PATCH_APPLIED
+# MODEL_PAYLOAD_PATCH_APPLIED
+# MODEL_TEXT_PATCH_APPLIED
+# MODEL_TEXT_OUTLINE_APPLIED
+# IDLE_GATE_PATCH_APPLIED
+# VIDEO_METADATA_PATCH_APPLIED

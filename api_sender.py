@@ -277,6 +277,7 @@ class ApiSender:
         }
         if extra:
             payload.update(extra)
+            payload.setdefault("model", "")
         if video_info and video_info.get("filename"):
             payload["video"] = {
                 "filename": video_info["filename"],
@@ -288,6 +289,10 @@ class ApiSender:
                 "label": video_info.get("label", ""),
                 "is_genesis": video_info.get("is_genesis", False),
                 "anomaly_label": video_info.get("anomaly_label", ""),
+                "model": video_info.get("model", payload.get("model", "")),
+                "model_detected": video_info.get("model_detected", payload.get("model_detected", "")),
+                "model_source": video_info.get("model_source", payload.get("model_source", "")),
+                "model_xml": video_info.get("model_xml", payload.get("model_xml", "")),
                 "skipped_expected": video_info.get("skipped_expected", []),
                 "recorded_at": video_info.get("recorded_at"),
                 "recorded_ts": video_info.get("recorded_ts"),
@@ -447,3 +452,4 @@ class ApiSender:
                     f"id={row_id} tetap di buffer"
                 )
                 return                                # server masih down: berhenti, coba 30 dtk lagi
+# MODEL_PAYLOAD_PATCH_APPLIED
