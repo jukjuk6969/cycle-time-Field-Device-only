@@ -854,7 +854,11 @@ class _SlotStream:
                 time.sleep(0.01)
                 continue
             last = frame
-            ok, buf = cv2.imencode(".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, _SLOT_QUALITY])
+            img = frame.copy()
+            txt = time.strftime("%Y-%m-%d %H:%M:%S")
+            cv2.putText(img, txt, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 3, cv2.LINE_AA)
+            cv2.putText(img, txt, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+            ok, buf = cv2.imencode(".jpg", img, [cv2.IMWRITE_JPEG_QUALITY, _SLOT_QUALITY])
             if ok:
                 with self.cond:
                     self.jpeg = buf.tobytes()

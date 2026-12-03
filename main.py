@@ -764,6 +764,7 @@ class YOLOInference:
         if self._engine and self.engine_enabled:
             self._engine.update(boxes, source=slot)
         return frame, dets
+    
     def get_result(self, slot=1):
         with self._out_lock:
             drawn, raw, dets = self._out.get(slot, (None, None, []))
@@ -871,7 +872,7 @@ def count_shift_videos(start: datetime, end: datetime):
 #  CTMonitorApp
 # ═══════════════════════════════════════════════════════════════════════════════
 class CTMonitorApp:
-    OUTPUT_FPS = 24
+    OUTPUT_FPS = 30
 
     def __init__(self, root: tk.Tk, args):
         self.root = root
@@ -1976,6 +1977,14 @@ class CTMonitorApp:
         if xml_path and xml_path.exists():
             self._ui(lambda: self._apply_logic_file(xml_path))
 
+    def _stamp_clock(self, img, ts):
+        """Jam (waktu lokal PC, detik) di pojok kiri atas. Menulis langsung ke img."""
+        txt = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+        scale = max(0.5, min(1.6, img.shape[1] / 1000.0))   # ikut lebar kanvas
+        thick = 1 if scale < 1.0 else 2
+        (_, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        self._text_outline(img, txt, (8, th + 8), scale, (255, 255, 255), thick)
+
     @staticmethod
     def _text_outline(img, txt, org, scale=0.6, fg=(255, 255, 255), thick=1,
                       outline=(0, 0, 0)):
@@ -2046,10 +2055,8 @@ class CTMonitorApp:
         ttk.Label(box, text="File:", foreground="#777777").pack(anchor="w")
         ttk.Label(box, textvariable=self._var_logic_file, wraplength=260,
                   foreground="#777777").pack(anchor="w")
-        ttk.Button(box, text="📂  Pilih file XML...",
-                   command=self._browse_logic).pack(fill="x", pady=(4, 6))
         ttk.Label(box, textvariable=self._var_logic, wraplength=260).pack(
-            anchor="w", pady=(2, 6))
+            anchor="w", pady=(4, 6))
         ttk.Button(box, text="✏  Edit ROI (Logic Editor)",
                    command=self._enter_roi_editor).pack(fill="x", pady=(0, 6), ipady=3)
         row = ttk.Frame(box)
@@ -2064,42 +2071,7 @@ class CTMonitorApp:
         ttk.Button(box, text="📦  Simpan sebagai Preset...",
                    command=self._save_preset).pack(fill="x", pady=(0, 4))
         ttk.Button(box, text="💾  Save Setup", command=self._save_setup).pack(fill="x")
-    def _browse_logic(self):
-        if self._roi_editor is not None:
-            messagebox.showinfo("Logic", "Close Logic Editor first before changing the XML file.")
-            return
-        path = filedialog.askopenfilename(
-            title="Choose ROI XML file (logic config)",
-            initialdir=str(self._logic_path.parent),
-            filetypes=[("XML", "*.xml"), ("All", "*.*")],
-        )
-        if not path:
-            return
-        new_path = Path(path)
-        try:
-            cfg = load_logic_xml(new_path)
-        except (OSError, ET.ParseError, ValueError, TypeError) as e:
-            messagebox.showerror("Logic", f"Gagal membaca {new_path.name}:\n{e}")
-            return
-        errors, _warnings = validate_logic(cfg)
-        if errors:
-            messagebox.showerror("Logic", f"{new_path.name} is invalid:\n" + "\n".join(errors))
-            return
 
-        # Siklus yang sedang berjalan tidak valid lagi untuk config baru
-
-        # Siklus yang sedang berjalan tidak valid lagi untuk config baru
-        self.yolo.engine.abort_cycle()
-        if self._ct_recorder:
-            self._ct_recorder.discard()
-        self._var_elapsed.set("—")
-        self._set_cycle_state("IDLE")
-
-        self._logic_path = new_path
-        self._var_logic_file.set(new_path.name)
-        self._logic_config = cfg
-        self._init_logic_engine()
-        logger.info(f"[Logic] File XML diganti ke {new_path}")
     def _on_logic_saved(self, p):
         """Dipanggil editor setelah Simpan / Simpan Sebagai: jadikan file itu config aktif."""
         p = Path(p)
@@ -2829,7 +2801,7 @@ class CTMonitorApp:
         except Exception:
             lp = None
         if not lp:
-            fail("No config yet.\nEnter Dev Mode, choose XML file, then click Save Setup.")
+            fail("No config yet.\nEnter Dev Mode, open Logic Editor and save a config, then click Save Setup.")
             return
         p = Path(lp)
         if not p.exists():
@@ -3462,7 +3434,9 @@ class CTMonitorApp:
     def _on_conf_change(self, _=None):
         v = round(self.conf_var.get(), 2)
         self.conf_label.config(text=f"{v:.2f}")
-        self.yolo.set_conf(min(v, self._roi_min_conf))
+        self.yolo.set_conf(v)
+        if self.yolo.engine:
+            self.yolo.engine.min_conf = v
 
     def _toggle_yolo(self):
         """Tombol global: aktifkan / nonaktifkan semua source."""
@@ -3763,6 +3737,7 @@ class CTMonitorApp:
                             w, h = canvas_size(len(slots), cell)
                             rec.configure(w, h, self.OUTPUT_FPS)
                 canvas = compose(slots, raw_get, cell)
+                self._stamp_clock(canvas, ts)
                 with self._frame_lock:
                     self._latest_frame = canvas
                 fd_slave_api.push_frame(canvas, layout_meta(slots, cell, sizes=sizes))
@@ -3776,6 +3751,9 @@ class CTMonitorApp:
                     if self.yolo.enabled:
                         ann = compose(rs, lambda s: None if s in lost else self._ann_frame(s),
                                       self._rec_cell)
+                    self._stamp_clock(raw, ts)                 # ← TAMBAH
+                    if ann is not raw:                         # ← TAMBAH
+                        self._stamp_clock(ann, ts)             # ← TAMBAH
                     try:
                         self._write_queue.put_nowait((raw, ann, time.perf_counter()))
                     except queue.Full:
@@ -3968,7 +3946,6 @@ class CTMonitorApp:
         tags = self._build_cycle_tags("manual")
         self._ffmpeg_raw = self._make_pipe(self._video_raw, width, height, codec, "28", tags)
         self._ffmpeg_ann = self._make_pipe(self._video_ann, width, height, codec, "28", tags)
-        self._ffmpeg_ann = self._make_pipe(self._video_ann, width, height, codec, "28")
         self._write_queue = queue.Queue(maxsize=120)     # harus sebelum recording = True
         self._rec_cell = cell
         self._rec_slots = slots                          # dikunci sampai berhenti

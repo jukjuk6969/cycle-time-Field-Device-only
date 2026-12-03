@@ -50,7 +50,7 @@ class LogicCycleEngine:
         self.on_cycle_rejected: Optional[Callable] = None
         self.on_cycle_aborted: Optional[Callable] = None
         self.min_cycle_getter: Optional[Callable] = None
-
+        self.min_conf = 0.0
         self._count = 0
         self._reset_runtime()
         if cfg is not None:
@@ -126,7 +126,8 @@ class LogicCycleEngine:
             if not self.ready():
                 return
             # simpan deteksi terbaru source ini, gabung dengan source lain yang masih segar
-            self._latest[source] = (t, [tuple(d[:6]) + (source,) for d in dets])
+            self._latest[source] = (t, [tuple(d[:6]) + (source,) for d in dets
+                                        if self._conf_ok(d, source)])
             merged = []
             for s, (ts, ds) in self._latest.items():
                 if s == source or t - ts <= self.STALE:
@@ -263,7 +264,22 @@ class LogicCycleEngine:
                 "wall": time.time(),
             }
 
-
+    def _conf_ok(self, d, source) -> bool:
+        """Filter 1 (slider, self.min_conf) + Filter 2 (min/max tiap ROI)."""
+        label, conf = d[4], d[5]
+        if conf < self.min_conf:                      # Filter 1
+            return False
+        for r in self.cfg.all_rois():                 # Filter 2
+            if getattr(r, "source", 1) != source:
+                continue
+            cls = getattr(r, "classes", None)
+            if cls and label not in cls:
+                continue
+            hi = getattr(r, "conf_max", None)         # nama atribut max: sesuaikan
+            if conf >= max(r.conf, self.min_conf) and (hi is None or conf <= hi):
+                return True
+        return False
+    
 # ── Uji mandiri ────────────────────────────────────────────────────────────
 def _selftest():
     from types import SimpleNamespace as NS

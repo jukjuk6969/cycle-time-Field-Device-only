@@ -27,10 +27,10 @@ def load_profiles(preset_dir, base_cfg=None, base_name: Optional[str] = None):
 
     Return (profiles, warnings, base_cfg). `profiles` = {nama_model: ModelProfile}.
     Model dilewati (dengan peringatan) bila: XML gagal dimuat, belum punya warna part,
-    warna kedaluwarsa (ROI berubah), geometri ROI warna beda dari acuan, atau ada ROI tanpa warna.
-    Acuan geometri = base_cfg, atau XML `base_name`, atau geometri yang dipakai paling banyak model.
+    atau ada ROI tanpa warna. Geometri ROI tidak dibandingkan (ROI berasal dari satu sumber).
+    Acuan ROI = base_cfg, atau XML `base_name`, atau XML pertama yang punya ROI + warna.
     """
-    from logic_editor import load_logic_xml, color_geometry_hash, color_refs_stale
+    from logic_editor import load_logic_xml
 
     warnings, cfgs = [], {}
     for p in sorted(Path(preset_dir).glob("*.xml")):
@@ -44,27 +44,20 @@ def load_profiles(preset_dir, base_cfg=None, base_name: Optional[str] = None):
             base_cfg = cfgs.get(base_name)
             if base_cfg is None:
                 warnings.append(f"Acuan '{base_name}' tidak ditemukan di {preset_dir}")
-        else:                                       # acuan = geometri yang dipakai paling banyak model
-            groups = {}
+        else:                                       # ROI berasal dari satu sumber: ambil XML pertama yang punya ROI + warna
             for _, c in sorted(cfgs.items()):
-                if c.color_rois and c.color_refs and not color_refs_stale(c):
-                    groups.setdefault(color_geometry_hash(c), []).append(c)
-            if groups:
-                base_cfg = max(groups.values(), key=len)[0]
+                if c.color_rois and c.color_refs:
+                    base_cfg = c
+                    break
     if base_cfg is None or not base_cfg.color_rois:
         warnings.append("Tidak ada XML dengan ROI warna + warna part sebagai acuan.")
         return {}, warnings, None
 
-    base_hash = color_geometry_hash(base_cfg)
     base_ids = {r.id for r in base_cfg.color_rois}
     profiles = {}
     for name, cfg in sorted(cfgs.items()):
         if not cfg.color_refs:
             warnings.append(f"{name}: belum ada warna part (dilewati)")
-        elif color_refs_stale(cfg):
-            warnings.append(f"{name}: ROI warna berubah sejak warna diambil, ambil ulang (dilewati)")
-        elif color_geometry_hash(cfg) != base_hash:
-            warnings.append(f"{name}: geometri ROI warna berbeda dari acuan (dilewati)")
         elif not base_ids.issubset(cfg.color_refs):
             miss = ", ".join(sorted(base_ids - set(cfg.color_refs)))
             warnings.append(f"{name}: ROI belum punya warna: {miss} (dilewati)")

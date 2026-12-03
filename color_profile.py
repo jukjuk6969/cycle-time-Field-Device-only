@@ -115,7 +115,29 @@ class ColorRef:
     def ignore_colors(self) -> list:
         return [(tuple(l), float(t)) for l, t in self.ignore]
 
+    def remove_detect(self, index: int) -> bool:
+        """Hapus warna DETEKSI ke-`index` (0 = warna utama, 1.. = isi `more`).
+        Warna utama hanya bisa dihapus bila masih ada warna tambahan (yang pertama naik jadi utama).
+        Return False bila tidak bisa dihapus -> hapus seluruh setpoint lewat ModelProfile.remove_ref()."""
+        if index < 0 or index > len(self.more):
+            return False
+        if index == 0:
+            if not self.more:
+                return False
+            lab, tol = self.more.pop(0)
+            self.lab, self.tol = tuple(lab), float(tol)
+            self.sigma = (0.0, 0.0, 0.0)
+            return True
+        del self.more[index - 1]
+        return True
 
+    def remove_ignore(self, index: int) -> bool:
+        """Hapus warna ABAIKAN ke-`index`."""
+        if 0 <= index < len(self.ignore):
+            del self.ignore[index]
+            return True
+        return False
+    
 @dataclass
 class ModelProfile:
     model_name: str
@@ -127,6 +149,9 @@ class ModelProfile:
     def missing(self, roi_ids) -> list:
         return [i for i in roi_ids if i not in self.refs]
 
+    def remove_ref(self, roi_id: str) -> bool:
+        """Hapus seluruh setpoint warna untuk satu ROI. True bila ada yang dihapus."""
+        return self.refs.pop(roi_id, None) is not None
 
 def auto_tol(sigma, k: float = TOL_K, t_min: float = TOL_MIN, t_max: float = TOL_MAX) -> float:
     sl, sa, sb = sigma

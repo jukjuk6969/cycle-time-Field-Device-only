@@ -136,13 +136,15 @@ def read_layout(path):
 
 # ── Folder & konstanta ────────────────────────────────────────────────────────
 TMP_DIR.mkdir(parents=True, exist_ok=True)
-
-_FPS = 24
+_QUEUE_BUDGET_MB = 3000     # RAM maksimum per sesi untuk antrean
+_QUEUE_MIN = 300            # minimal frame (10 detik pada 30 fps)
+_QUEUE_MAX = 3000           # maksimal frame (100 detik pada 30 fps)
+_FPS = 30
 _CODEC = "libx265"
-_PRESET = "fast"
-_CRF = "27"
+_PRESET = "medium"
+_CRF = "28"
 _MAXRATE = "1M"           # batas bawah; bitrate naik mengikuti jumlah piksel (lihat _rate_k)
-_BPP = 0.05               # bit per piksel per frame untuk batas bitrate
+_BPP = 0.08               # bit per piksel per frame untuk batas bitrate
 _BUFSIZE = "2M"
 _END = object()
 
@@ -156,7 +158,7 @@ def _slug(text: str, maxlen: int = 40) -> str:
 # ── Session: satu rekaman cycle ───────────────────────────────────────────────
 
 class _Session:
-    def __init__(self, cmd, temp_path, start_ts, fps):
+    def __init__(self, cmd, temp_path, start_ts, fps, qsize=600):
         self.cmd = cmd
         self.pipe = None                 # diisi oleh thread sesi
         self.temp_path = temp_path
@@ -178,6 +180,7 @@ class _Session:
         self.killed = False
         self.errlog = None
         self.thread.start()
+        self.queue = queue.Queue(maxsize=qsize)
 
     def _spawn(self) -> bool:
         t0 = time.perf_counter()
@@ -185,7 +188,7 @@ class _Session:
             self.errlog = open(self.temp_path.with_suffix(".log"), "wb")
             self.pipe = subprocess.Popen(
                 self.cmd, stdin=subprocess.PIPE, stderr=self.errlog,
-                creationflags=getattr(subprocess, "ABOVE_NORMAL_PRIORITY_CLASS", 0))
+                creationflags=getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0))
             win_perf.disable_throttling(getattr(self.pipe, "_handle", None))
         except Exception as e:
             self.failed = True
@@ -280,7 +283,7 @@ class VideoRecorder:
         self.codec = codec
         self._cur: Optional[_Session] = None
         self._genesis_next = True
-        self._preroll = deque(maxlen=30)
+        self._preroll = deque(maxlen=36)
         self._pre_lock = threading.Lock()
         self._lock = threading.Lock()
 
@@ -321,6 +324,9 @@ class VideoRecorder:
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
         temp = TMP_DIR / f"_tmp_{self._prefix}_{stamp}.mp4"
         extra = ["-tag:v", "hvc1"] if self.codec == "libx265" else []
+        if self.codec == "libx265":
+            extra += ["-x265-params",
+                      "log-level=error:bframes=8:rc-lookahead=40:ref=4:aq-mode=3"]
         tag = _layout_tag(layout)
         rate_k = _rate_k(self.frame_width, self.frame_height, self.fps)
         if tag:
@@ -336,7 +342,10 @@ class VideoRecorder:
                "-maxrate", f"{rate_k}k", "-bufsize", f"{rate_k * 2}k",
                "-pix_fmt", "yuv420p", *extra, "-movflags", "+faststart+use_metadata_tags",
                str(temp)]
-        s = _Session(cmd, temp, start_ts, self.fps)
+        frame_bytes = self.frame_width * self.frame_height * 3
+        qsize = max(_QUEUE_MIN, min(_QUEUE_MAX, (_QUEUE_BUDGET_MB * 1024 * 1024) // frame_bytes))
+        s = _Session(cmd, temp, start_ts, self.fps, qsize)
+        logger.info(f"[VideoRecorder] antrean maks {qsize} frame (~{qsize * frame_bytes / 1e6:.0f} MB)")
         s.label = LABEL_GENESIS if self._genesis_next else ""
         self._genesis_next = False
         with self._pre_lock:
